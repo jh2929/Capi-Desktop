@@ -13,7 +13,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::WebviewWindowBuilder;
 use tauri::{Emitter, Manager};
 
+pub mod cast;
 pub mod mcp;
+pub mod voice;
 pub use mcp::run_stdio_mcp;
 
 struct LocalServerState {
@@ -28,7 +30,7 @@ struct LocalServerInfo {
 }
 
 #[derive(Clone, Default)]
-struct LocalRoots(Arc<Mutex<Vec<PathBuf>>>);
+pub(crate) struct LocalRoots(Arc<Mutex<Vec<PathBuf>>>);
 
 impl LocalRoots {
     fn allow(&self, path: &std::path::Path) -> bool {
@@ -212,6 +214,10 @@ pub struct MediaState {
     pub stream_url: String,
     #[serde(default)]
     pub track_id: String,
+    #[serde(default)]
+    pub lyric_line: String,
+    #[serde(default)]
+    pub next_lyric_line: String,
 }
 
 impl Default for MediaState {
@@ -229,18 +235,862 @@ impl Default for MediaState {
             repeat: "none".to_string(),
             stream_url: String::new(),
             track_id: String::new(),
+            lyric_line: String::new(),
+            next_lyric_line: String::new(),
         }
     }
 }
 
-static ACTIVE_PROXY_CONNECTIONS: std::sync::atomic::AtomicUsize =
+pub(crate) static ACTIVE_PROXY_CONNECTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-const MAX_PROXY_CONNECTIONS: usize = 32;
+pub(crate) const MAX_PROXY_CONNECTIONS: usize = 32;
 
 struct ProxyConnGuard;
 impl Drop for ProxyConnGuard {
     fn drop(&mut self) {
         ACTIVE_PROXY_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HttpServerContext {
+    pub capi_dir: PathBuf,
+    pub client: reqwest::blocking::Client,
+    pub app: tauri::AppHandle,
+    pub media_state: Arc<Mutex<MediaState>>,
+    pub token: String,
+    pub roots: LocalRoots,
+    pub is_lan_cast: bool,
+    pub local_port: u16,
+    pub local_token: String,
+    pub cast_volume: Arc<Mutex<f64>>,
+}
+
+fn build_proxy_http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("No se pudo crear el cliente HTTP del proxy: {}", e))
+}
+
+fn is_allowed_lan_origin(origin: &str, host_header: Option<&str>) -> bool {
+    if let Some(host) = host_header {
+        if origin == format!("http://{}", host) {
+            return true;
+        }
+    }
+    if let Ok(parsed) = reqwest::Url::parse(origin) {
+        if parsed.scheme() == "https" {
+            if let Some(h) = parsed.host_str() {
+                if h == "gstatic.com" || h.ends_with(".gstatic.com") || h == "cast.google.com" {
+                    return true;
+                }
+            }
+        }
+        if parsed.scheme() == "http" {
+            if let Some(std::net::IpAddr::V4(v4)) = parsed
+                .host_str()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+            {
+                return v4.is_private() || v4.is_loopback();
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn handle_http_connection(mut stream: std::net::TcpStream, ctx: HttpServerContext) {
+    let _guard = ProxyConnGuard;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+
+    let capi_dir_check = ctx.capi_dir.clone();
+    let client = ctx.client;
+    let app = ctx.app;
+    let media_state = ctx.media_state;
+    let token = ctx.token;
+    let roots = ctx.roots;
+
+    let mut buffer = [0; 4096];
+    if let Ok(n) = stream.read(&mut buffer) {
+        let request = String::from_utf8_lossy(&buffer[..n]);
+        let first_line = request.lines().next().unwrap_or("");
+        let parts: Vec<&str> = first_line.split_whitespace().collect();
+        if parts.len() >= 2 && (parts[0] == "GET" || parts[0] == "HEAD" || parts[0] == "OPTIONS") {
+            let is_head = parts[0] == "HEAD";
+            let is_options = parts[0] == "OPTIONS";
+            let path_and_query = parts[1];
+
+            let mut origin_header = None;
+            let mut host_header = None;
+            for line in request.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key_lower = k.trim().to_ascii_lowercase();
+                    if key_lower == "origin" {
+                        origin_header = Some(v.trim().to_string());
+                    } else if key_lower == "host" {
+                        host_header = Some(v.trim().to_string());
+                    }
+                }
+            }
+
+            if let Some(ref o) = origin_header {
+                let mut is_allowed = o == "tauri://localhost"
+                    || o == "http://tauri.localhost"
+                    || o == "https://tauri.localhost"
+                    || o.starts_with("http://localhost:")
+                    || o.starts_with("http://127.0.0.1:");
+                if !is_allowed && ctx.is_lan_cast {
+                    is_allowed = is_allowed_lan_origin(o, host_header.as_deref());
+                }
+                if !is_allowed {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            }
+
+            let allow_origin = match origin_header {
+                Some(ref o) => o.clone(),
+                None => "*".to_string(),
+            };
+            let cors = format!(
+                "Access-Control-Allow-Origin: {}\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: Range, Content-Type, Authorization, X-Capi-Token\r\n\
+Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
+Vary: Origin\r\n",
+                allow_origin
+            );
+
+            if is_options {
+                let resp = format!(
+                    "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                    cors
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                return;
+            }
+
+            if !has_valid_token_req(path_and_query, &request, &token) {
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    cors
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                return;
+            }
+
+            let req_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+
+            // ─── Logo Asset: /logo.png or /assets/Logo.png ───────
+            if req_path == "/logo.png" || req_path == "/assets/Logo.png" {
+                let png = cast::logo_png_bytes();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\n{}\r\n",
+                    png.len(),
+                    cors
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                if !is_head {
+                    let _ = stream.write_all(png);
+                }
+                return;
+            }
+
+            // ─── TV Cast Screen: /tv ────────────────────
+            if req_path == "/tv" || req_path == "/cast/receiver" {
+                let html = cast::render_tv_html(&token);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{}Content-Length: {}\r\n\r\n",
+                        cors,
+                        html.len()
+                    )
+                    .as_bytes(),
+                );
+                if !is_head {
+                    let _ = stream.write_all(html.as_bytes());
+                }
+                return;
+            }
+            // ─── Media Control API ─────────────────────
+            if path_and_query.starts_with("/api/") {
+                let api_path = req_path;
+                let api_query = path_and_query
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or("");
+                match api_path {
+                    "/api/play-pause" => {
+                        let _ =
+                            app.emit("mpris-command", serde_json::json!({"action": "play-pause"}));
+                        let body = b"{\"ok\":true}";
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n",
+                                cors,
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        if !is_head {
+                            let _ = stream.write_all(body);
+                        }
+                    }
+                    "/api/next" => {
+                        let _ = app.emit("mpris-command", serde_json::json!({"action": "next"}));
+                        let body = b"{\"ok\":true}";
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n",
+                                cors,
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        if !is_head {
+                            let _ = stream.write_all(body);
+                        }
+                    }
+                    "/api/prev" => {
+                        let _ = app.emit("mpris-command", serde_json::json!({"action": "prev"}));
+                        let body = b"{\"ok\":true}";
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n",
+                                cors,
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        if !is_head {
+                            let _ = stream.write_all(body);
+                        }
+                    }
+                    "/api/volume" => {
+                        let resp = if let Some(level_str) = api_query.split("level=").nth(1) {
+                            if let Ok(level) =
+                                level_str.split('&').next().unwrap_or("").parse::<f64>()
+                            {
+                                let _ = app.emit(
+                                    "mpris-command",
+                                    serde_json::json!({"action": "volume", "level": level}),
+                                );
+                                "{\"ok\":true}"
+                            } else {
+                                "{\"ok\":false,\"error\":\"invalid volume\"}"
+                            }
+                        } else {
+                            "{\"ok\":false,\"error\":\"missing level\"}"
+                        };
+                        let body = if is_head { "" } else { resp };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+                                cors,
+                                resp.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    "/api/seek" => {
+                        let resp = if let Some(pos_str) = api_query.split("position=").nth(1) {
+                            if let Ok(pos) = pos_str.split('&').next().unwrap_or("").parse::<f64>()
+                            {
+                                let _ = app.emit(
+                                    "mpris-command",
+                                    serde_json::json!({"action": "seek", "position": pos}),
+                                );
+                                "{\"ok\":true}"
+                            } else {
+                                "{\"ok\":false,\"error\":\"invalid position\"}"
+                            }
+                        } else {
+                            "{\"ok\":false,\"error\":\"missing position\"}"
+                        };
+                        let body = if is_head { "" } else { resp };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+                                cors,
+                                resp.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    p if p == "/api/status" || p == "/api/state" => {
+                        let mut snapshot = match media_state.lock() {
+                            Ok(g) => g.clone(),
+                            Err(_) => {
+                                let err = b"{\"ok\":false,\"error\":\"lock failed\"}";
+                                let _ = stream.write_all(
+                                    format!(
+                                        "HTTP/1.1 500 Error\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n",
+                                        cors,
+                                        err.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                                if !is_head {
+                                    let _ = stream.write_all(err);
+                                }
+                                return;
+                            }
+                        };
+                        if ctx.is_lan_cast {
+                            let lan_host = host_header.clone().unwrap_or_else(|| {
+                                format!(
+                                    "{}:{}",
+                                    cast::get_local_subnet_ips().0,
+                                    stream
+                                        .local_addr()
+                                        .map(|a| a.port())
+                                        .unwrap_or(ctx.local_port)
+                                )
+                            });
+                            snapshot.stream_url = cast::rewrite_url_for_lan(
+                                &snapshot.stream_url,
+                                &lan_host,
+                                ctx.local_port,
+                                &ctx.local_token,
+                                &token,
+                            );
+                            if snapshot.thumbnail.contains("127.0.0.1")
+                                || snapshot.thumbnail.contains("localhost")
+                            {
+                                snapshot.thumbnail = cast::rewrite_url_for_lan(
+                                    &snapshot.thumbnail,
+                                    &lan_host,
+                                    ctx.local_port,
+                                    &ctx.local_token,
+                                    &token,
+                                );
+                            }
+                            if let Ok(cast_vol) = ctx.cast_volume.lock() {
+                                snapshot.volume = *cast_vol;
+                            }
+                        }
+                        let json = serde_json::to_string(&snapshot).unwrap_or_default();
+                        let body = if is_head { "" } else { json.as_str() };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+                                cors,
+                                json.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    _ => {
+                        let err = "{\"ok\":false,\"error\":\"unknown\"}";
+                        let body = if is_head { "" } else { err };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+                                cors,
+                                err.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+                return;
+            }
+
+            // ─── Image proxy: /image?url=... ───────────
+            if path_and_query.starts_with("/image") {
+                if let Some((_, rest)) = path_and_query.split_once("url=") {
+                    let encoded_url = rest
+                        .split("&token=")
+                        .next()
+                        .unwrap_or(rest)
+                        .split('&')
+                        .next()
+                        .unwrap_or("");
+                    let img_url = match urlencoding::decode(encoded_url) {
+                        Ok(d) => d.into_owned(),
+                        Err(_) => encoded_url.to_string(),
+                    };
+                    if !is_allowed_image_url(&img_url) {
+                        let resp =
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                    if let Ok(mut resp) = client.get(&img_url).send() {
+                        let status = resp.status();
+                        let content_type = resp
+                            .headers()
+                            .get("content-type")
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("image/jpeg");
+                        let content_length_hdr = resp
+                            .headers()
+                            .get("content-length")
+                            .and_then(|h| h.to_str().ok())
+                            .map(|len| format!("Content-Length: {}\r\n", len))
+                            .unwrap_or_else(|| "Connection: close\r\n".to_string());
+                        let cache_control = resp
+                            .headers()
+                            .get("cache-control")
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("public, max-age=86400");
+                        let status_line = format!(
+                            "HTTP/1.1 {} {}\r\n",
+                            status.as_u16(),
+                            status.canonical_reason().unwrap_or("OK")
+                        );
+                        let response_headers = format!(
+                            "{}Content-Type: {}\r\n{}Cache-Control: {}\r\n{}\r\n",
+                            status_line, content_type, content_length_hdr, cache_control, cors
+                        );
+                        let _ = stream.write_all(response_headers.as_bytes());
+                        if !is_head {
+                            let mut buf = [0; 65536];
+                            while let Ok(n) = resp.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                if stream.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else {
+                    let resp =
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                return;
+            }
+
+            // ─── Audio stream proxy: /play?url=... ─────
+            if let Some((_, rest)) = path_and_query.split_once("url=") {
+                let encoded_url = rest
+                    .split("&token=")
+                    .next()
+                    .unwrap_or(rest)
+                    .split('&')
+                    .next()
+                    .unwrap_or("");
+                let decoded_url = match urlencoding::decode(encoded_url) {
+                    Ok(d) => d.into_owned(),
+                    Err(_) => encoded_url.to_string(),
+                };
+                if !is_allowed_play_url(&decoded_url) {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+
+                let mut range_header = None;
+                for line in request.lines() {
+                    if line.to_lowercase().starts_with("range:") {
+                        range_header = Some(line.to_string());
+                    }
+                }
+                println!(
+                    "[PROXY] Incoming request for url: {}",
+                    &decoded_url[..std::cmp::min(100, decoded_url.len())]
+                );
+
+                let wants_full = range_header.is_none();
+                let (range_start, range_end, upstream_range) =
+                    parse_client_range(range_header.as_deref());
+
+                // (b) Reintentar cuando upstream devuelve 206 con body vacío o falla la conexión inicial
+                let mut initial_response = None;
+                for attempt in 0..3 {
+                    let req = client.get(&decoded_url).header("Range", &upstream_range);
+                    if let Ok(resp) = req.send() {
+                        let status = resp.status();
+                        if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
+                            initial_response = Some(resp);
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
+                }
+
+                let mut response = match initial_response {
+                    Some(r) => r,
+                    None => {
+                        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                };
+
+                let status = response.status();
+                let headers = response.headers();
+
+                let content_type = headers
+                    .get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("audio/mp4");
+                let upstream_length = headers.get("content-length").and_then(|h| h.to_str().ok());
+                let content_range = headers
+                    .get("content-range")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_string);
+
+                let (status_line, content_length, content_range) =
+                    if wants_full && status == reqwest::StatusCode::PARTIAL_CONTENT {
+                        // `bytes=0-` devuelve el archivo completo como
+                        // 206; se presenta como 200 para que WebKit
+                        // no limite la duración al primer bloque.
+                        let total = content_range
+                            .as_deref()
+                            .and_then(|value| value.rsplit('/').next())
+                            .filter(|value| *value != "*")
+                            .map(str::to_string)
+                            .or_else(|| upstream_length.map(str::to_string));
+                        ("HTTP/1.1 200 OK\r\n".to_string(), total, None)
+                    } else {
+                        (
+                            format!(
+                                "HTTP/1.1 {} {}\r\n",
+                                status.as_u16(),
+                                status.canonical_reason().unwrap_or("OK")
+                            ),
+                            upstream_length.map(str::to_string),
+                            content_range,
+                        )
+                    };
+
+                let conn_hdr = if ctx.is_lan_cast {
+                    "close"
+                } else {
+                    "keep-alive"
+                };
+                let mut response_headers = format!(
+                                "{}Content-Type: {}\r\nAccept-Ranges: bytes\r\nConnection: {}\r\ntransferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n{}",
+                                status_line, content_type, conn_hdr, cors
+                            );
+                if let Some(ref length) = content_length {
+                    response_headers.push_str(&format!("Content-Length: {}\r\n", length));
+                }
+                if let Some(ref range_val) = content_range {
+                    response_headers.push_str(&format!("Content-Range: {}\r\n", range_val));
+                }
+                response_headers.push_str("\r\n");
+
+                let _ = stream.set_nodelay(true);
+                if stream.write_all(response_headers.as_bytes()).is_ok() {
+                    let _ = stream.flush();
+                    if !is_head {
+                        let expected_bytes: Option<u64> = content_length
+                            .as_deref()
+                            .and_then(|l| l.parse::<u64>().ok());
+                        let mut buf = [0; 65536];
+                        let mut total_bytes: u64 = 0;
+                        let mut consecutive_empty_resumes = 0;
+                        let write_start = std::time::Instant::now();
+
+                        loop {
+                            let mut bytes_read = 0;
+                            match response.read(&mut buf) {
+                                Ok(n) => bytes_read = n,
+                                Err(e) => {
+                                    println!("[PROXY] Read error from upstream: {}", e);
+                                }
+                            }
+
+                            if bytes_read > 0 {
+                                consecutive_empty_resumes = 0;
+                                if stream.write_all(&buf[..bytes_read]).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                                total_bytes += bytes_read as u64;
+                            }
+
+                            if let Some(expected) = expected_bytes {
+                                if total_bytes >= expected {
+                                    break;
+                                }
+                            }
+
+                            // Si el chunk upstream termina antes de alcanzar total_bytes == expected_bytes:
+                            // (a) Validar total_bytes == Content-Length y continuar chunk con Range: bytes={siguiente}-
+                            if bytes_read == 0 {
+                                if let Some(expected) = expected_bytes {
+                                    if total_bytes < expected {
+                                        let next_start = range_start.saturating_add(total_bytes);
+                                        let resume_range = if let Some(re) = range_end {
+                                            format!("bytes={}-{}", next_start, re)
+                                        } else {
+                                            format!("bytes={}-", next_start)
+                                        };
+                                        println!("[PROXY] Stream chunk ended at {}/{} bytes. Resuming upstream with Range: {}", total_bytes, expected, resume_range);
+
+                                        // (b) Reintentar si upstream devuelve 206 con body vacío
+                                        let mut resumed_resp = None;
+                                        for attempt in 0..4 {
+                                            let req = client
+                                                .get(&decoded_url)
+                                                .header("Range", &resume_range);
+                                            if let Ok(r) = req.send() {
+                                                let s = r.status();
+                                                if s.is_success()
+                                                    || s == reqwest::StatusCode::PARTIAL_CONTENT
+                                                {
+                                                    resumed_resp = Some(r);
+                                                    break;
+                                                }
+                                            }
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                200 * (attempt + 1),
+                                            ));
+                                        }
+
+                                        if let Some(r) = resumed_resp {
+                                            consecutive_empty_resumes += 1;
+                                            if consecutive_empty_resumes >= 4 {
+                                                println!("[PROXY] Upstream repeatedly returned empty body on resume, stopping.");
+                                                break;
+                                            }
+                                            response = r;
+                                            continue;
+                                        } else {
+                                            println!(
+                                                "[PROXY] Upstream resume failed after retries."
+                                            );
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        println!(
+                            "[PROXY] Finished sending stream. Total bytes: {} | Time: {}ms",
+                            total_bytes,
+                            write_start.elapsed().as_millis()
+                        );
+                    }
+                }
+                return;
+            } else if let Some((_, rest)) = path_and_query.split_once("path=") {
+                let encoded_path = rest.split('&').next().unwrap_or(rest);
+                let decoded_str = match urlencoding::decode(encoded_path) {
+                    Ok(d) => d.into_owned(),
+                    Err(_) => encoded_path.to_string(),
+                };
+
+                let param_title = path_and_query
+                    .split("title=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| urlencoding::decode(s).ok())
+                    .map(|s| s.into_owned());
+                let param_artist = path_and_query
+                    .split("artist=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| urlencoding::decode(s).ok())
+                    .map(|s| s.into_owned());
+
+                let initial_path = std::path::PathBuf::from(&decoded_str);
+                let mut resolved_path = initial_path.clone();
+                let mut exists = resolved_path.is_file();
+
+                // Si la ruta exacta no existe en disco, buscar recursivamente en Capi y en raíces locales (hasta 15 niveles de profundidad)
+                if !exists {
+                    let target_filename = initial_path.file_name();
+                    let target_stem = initial_path.file_stem();
+
+                    if let Some(found) = find_audio_file_recursive(
+                        &capi_dir_check,
+                        target_filename,
+                        target_stem,
+                        param_title.as_deref(),
+                        param_artist.as_deref(),
+                        0,
+                        15,
+                    ) {
+                        resolved_path = found;
+                        exists = true;
+                    } else {
+                        for root_dir in roots.get_all() {
+                            if let Some(found) = find_audio_file_recursive(
+                                &root_dir,
+                                target_filename,
+                                target_stem,
+                                param_title.as_deref(),
+                                param_artist.as_deref(),
+                                0,
+                                15,
+                            ) {
+                                resolved_path = found;
+                                exists = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let file_path = resolved_path.as_path();
+                let is_audio_ext = file_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        let ext_lower = ext.to_lowercase();
+                        ext_lower == "mp3"
+                            || ext_lower == "wav"
+                            || ext_lower == "ogg"
+                            || ext_lower == "m4a"
+                            || ext_lower == "flac"
+                            || ext_lower == "aac"
+                            || ext_lower == "webm"
+                            || ext_lower == "opus"
+                    })
+                    .unwrap_or(false);
+                let canonical = std::fs::canonicalize(file_path).ok();
+                let under_root = canonical
+                    .as_ref()
+                    .map(|path| path.starts_with(&capi_dir_check) || roots.contains(path))
+                    .unwrap_or(false);
+                let is_allowed = exists && file_path.is_file() && is_audio_ext && under_root;
+                if is_allowed {
+                    if let Ok(mut file) = File::open(file_path) {
+                        let file_size = match file.metadata() {
+                            Ok(m) => m.len(),
+                            Err(_) => {
+                                let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+                                return;
+                            }
+                        };
+
+                        if file_size == 0 {
+                            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+
+                        let mut range_start = 0u64;
+                        let mut range_end = file_size.saturating_sub(1);
+                        let mut is_partial = false;
+
+                        for line in request.lines() {
+                            let line_lower = line.to_lowercase();
+                            if line_lower.starts_with("range:") {
+                                if let Some((_, range_part)) = line.split_once("bytes=") {
+                                    let range_str = range_part.trim();
+                                    let range_parts: Vec<&str> = range_str.split('-').collect();
+                                    if let Ok(start) = range_parts[0].parse::<u64>() {
+                                        if start >= file_size {
+                                            let resp = format!(
+                                                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                                file_size
+                                                            );
+                                            let _ = stream.write_all(resp.as_bytes());
+                                            return;
+                                        }
+                                        range_start = start;
+                                        is_partial = true;
+                                    }
+                                    if range_parts.len() > 1 && !range_parts[1].is_empty() {
+                                        if let Ok(end) = range_parts[1].parse::<u64>() {
+                                            range_end = end.min(file_size.saturating_sub(1));
+                                            if range_end < range_start {
+                                                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                                let _ = stream.write_all(resp.as_bytes());
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let content_length = range_end - range_start + 1;
+                        let status_line = if is_partial {
+                            "HTTP/1.1 206 Partial Content\r\n"
+                        } else {
+                            "HTTP/1.1 200 OK\r\n"
+                        };
+
+                        let ext = file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let mime_type = match ext.as_str() {
+                            "m4a" => "audio/mp4",
+                            "mp3" => "audio/mpeg",
+                            "wav" => "audio/wav",
+                            "ogg" => "audio/ogg",
+                            "flac" => "audio/flac",
+                            "aac" => "audio/aac",
+                            "webm" => "audio/webm",
+                            "opus" => "audio/opus",
+                            _ => "application/octet-stream",
+                        };
+
+                        let conn_hdr = if ctx.is_lan_cast {
+                            "close"
+                        } else {
+                            "keep-alive"
+                        };
+                        let mut response_headers = format!(
+                                        "{}Content-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: {}\r\ntransferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n{}",
+                                        status_line, mime_type, content_length, conn_hdr, cors
+                                    );
+
+                        if is_partial {
+                            response_headers.push_str(&format!(
+                                "Content-Range: bytes {}-{}/{}\r\n",
+                                range_start, range_end, file_size
+                            ));
+                        }
+
+                        response_headers.push_str("\r\n");
+
+                        if stream.write_all(response_headers.as_bytes()).is_ok() && !is_head {
+                            use std::io::Seek;
+                            if file.seek(std::io::SeekFrom::Start(range_start)).is_ok() {
+                                let mut chunk = [0; 65536];
+                                let mut remaining = content_length;
+                                while remaining > 0 {
+                                    let to_read =
+                                        std::cmp::min(remaining, chunk.len() as u64) as usize;
+                                    match file.read(&mut chunk[..to_read]) {
+                                        Ok(0) => break,
+                                        Ok(bytes_read) => {
+                                            if stream.write_all(&chunk[..bytes_read]).is_err() {
+                                                break;
+                                            }
+                                            remaining -= bytes_read as u64;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(response.as_bytes());
     }
 }
 
@@ -250,6 +1100,7 @@ fn start_local_server(
     media_state: std::sync::Arc<std::sync::Mutex<MediaState>>,
     token: String,
     roots: LocalRoots,
+    client: reqwest::blocking::Client,
 ) -> Result<u16, String> {
     let port = (12761..12771)
         .find(|&p| TcpListener::bind(format!("127.0.0.1:{}", p)).is_ok())
@@ -258,14 +1109,19 @@ fn start_local_server(
         .map_err(|e| format!("No se pudo bindear al puerto {}: {}", port, e))?;
     println!("[PROXY] Server started on port {}", port);
     let capi_dir = capi_dir.canonicalize().unwrap_or(capi_dir);
-    let capi_dir = capi_dir.clone();
-
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .pool_idle_timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("No se pudo crear el cliente HTTP del proxy: {}", e))?;
+    let cast_volume = Arc::new(Mutex::new(1.0));
+    let ctx = HttpServerContext {
+        capi_dir,
+        client,
+        app,
+        media_state,
+        token,
+        roots,
+        is_lan_cast: false,
+        local_port: port,
+        local_token: String::new(),
+        cast_volume,
+    };
 
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -277,855 +1133,9 @@ fn start_local_server(
                 continue;
             }
             ACTIVE_PROXY_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-            let capi_dir = capi_dir.clone();
-            let client = client.clone();
-            let app = app.clone();
-            let media_state = media_state.clone();
-            let token = token.clone();
-            let roots = roots.clone();
-            let capi_dir_check = capi_dir.clone();
+            let conn_ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _guard = ProxyConnGuard;
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
-
-                let mut buffer = [0; 4096];
-                if let Ok(n) = stream.read(&mut buffer) {
-                    let request = String::from_utf8_lossy(&buffer[..n]);
-                    let first_line = request.lines().next().unwrap_or("");
-                    let parts: Vec<&str> = first_line.split_whitespace().collect();
-                    if parts.len() >= 2
-                        && (parts[0] == "GET" || parts[0] == "HEAD" || parts[0] == "OPTIONS")
-                    {
-                        let is_head = parts[0] == "HEAD";
-                        let is_options = parts[0] == "OPTIONS";
-                        let path_and_query = parts[1];
-
-                        // Extract and validate Origin
-                        let mut origin_header = None;
-                        for line in request.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("origin") {
-                                    origin_header = Some(v.trim().to_string());
-                                }
-                            }
-                        }
-
-                        if let Some(ref o) = origin_header {
-                            let is_allowed = o == "tauri://localhost"
-                                || o == "http://tauri.localhost"
-                                || o == "https://tauri.localhost"
-                                || o.starts_with("http://localhost:")
-                                || o.starts_with("http://127.0.0.1:");
-                            if !is_allowed {
-                                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = stream.write_all(resp.as_bytes());
-                                return;
-                            }
-                        }
-
-                        let allow_origin = match origin_header {
-                            Some(ref o) => o.clone(),
-                            None => "*".to_string(),
-                        };
-                        let cors = format!(
-                            "Access-Control-Allow-Origin: {}\r\n\
-Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-Access-Control-Allow-Headers: Range, Content-Type, Authorization, X-Capi-Token\r\n\
-Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
-Vary: Origin\r\n",
-                            allow_origin
-                        );
-
-                        if is_options {
-                            let resp = format!("HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: keep-alive\r\n\r\n", cors);
-                            let _ = stream.write_all(resp.as_bytes());
-                            return;
-                        }
-
-                        if !has_valid_token_req(path_and_query, &request, &token) {
-                            let resp = format!("HTTP/1.1 403 Forbidden\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", cors);
-                            let _ = stream.write_all(resp.as_bytes());
-                            return;
-                        }
-
-                        // ─── TV Cast Screen: /tv ────────────────────
-                        if path_and_query == "/tv"
-                            || path_and_query.starts_with("/tv?")
-                            || path_and_query == "/cast/receiver"
-                        {
-                            let html = r#"<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Capi TV</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap" rel="stylesheet">
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body, html {
-      width: 100vw;
-      height: 100vh;
-      overflow: hidden;
-      background: #000000;
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      color: #fff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    /* Dynamic Full-Screen Blur Backdrop */
-    .bg-blur {
-      position: absolute;
-      top: -15%;
-      left: -15%;
-      width: 130%;
-      height: 130%;
-      background-size: cover;
-      background-position: center;
-      filter: blur(90px) brightness(0.40) saturate(2);
-      transform: scale(1.18);
-      transition: background-image 1.2s cubic-bezier(0.2, 0.8, 0.2, 1);
-      z-index: 1;
-    }
-    .bg-overlay {
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(circle at center, rgba(0,0,0,0.15) 0%, rgba(0,0,0,0.75) 100%);
-      z-index: 2;
-    }
-    /* Top Left Capi Logo & Brand */
-    .brand-container {
-      position: absolute;
-      top: 48px;
-      left: 56px;
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      z-index: 10;
-      animation: fadeIn 1s ease;
-    }
-    .brand-logo {
-      width: 44px;
-      height: 44px;
-      border-radius: 14px;
-      background: linear-gradient(135deg, #d0bcff 0%, #381e72 100%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 8px 32px rgba(208, 188, 255, 0.3);
-    }
-    .brand-logo svg {
-      width: 24px;
-      height: 24px;
-      fill: #ffffff;
-    }
-    .brand-text {
-      font-size: 32px;
-      font-weight: 900;
-      letter-spacing: -0.04em;
-      color: #ffffff;
-      text-shadow: 0 2px 20px rgba(0,0,0,0.8);
-    }
-    /* Center: Only the Cover Art */
-    .center-card {
-      position: relative;
-      z-index: 10;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      animation: zoomIn 1s cubic-bezier(0.16, 1, 0.3, 1);
-    }
-    .cover-container {
-      width: 480px;
-      height: 480px;
-      max-width: 68vh;
-      max-height: 68vh;
-      border-radius: 36px;
-      overflow: hidden;
-      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.9), 0 0 80px rgba(208, 188, 255, 0.2);
-      border: 2px solid rgba(255, 255, 255, 0.18);
-      background: #121214;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: transform 0.6s ease;
-    }
-    .cover-img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-      transition: opacity 0.5s ease;
-    }
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(-10px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes zoomIn {
-      from { opacity: 0; transform: scale(0.92); }
-      to { opacity: 1; transform: scale(1); }
-    }
-    audio { display: none; }
-  </style>
-</head>
-<body>
-  <div class="bg-blur" id="bgBlur"></div>
-  <div class="bg-overlay"></div>
-
-  <!-- Top-Left Branding -->
-  <div class="brand-container">
-    <div class="brand-logo">
-      <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
-    </div>
-    <span class="brand-text">Capi</span>
-  </div>
-
-  <!-- Centered Album Cover Only -->
-  <div class="center-card">
-    <div class="cover-container">
-      <img id="coverImg" class="cover-img" src="/assets/Logo.png" alt="Cover Art">
-    </div>
-  </div>
-
-  <audio id="tvAudio" autoplay preload="auto"></audio>
-
-  <script>
-    const coverImg = document.getElementById('coverImg');
-    const bgBlur = document.getElementById('bgBlur');
-    const CAPI_TOKEN = "__CAPI_TOKEN__";
-    const tvAudio = document.getElementById('tvAudio');
-    let lastTrackId = '';
-
-    async function sync() {
-      try {
-        const res = await fetch('/api/state?token=' + encodeURIComponent(CAPI_TOKEN));
-        if (!res.ok) return;
-        const s = await res.json();
-        if (s) {
-          if (s.thumbnail && coverImg.src !== s.thumbnail) {
-            coverImg.src = s.thumbnail;
-            bgBlur.style.backgroundImage = `url('${s.thumbnail}')`;
-          }
-          if (s.track_id && s.track_id !== lastTrackId && s.stream_url) {
-            lastTrackId = s.track_id;
-            tvAudio.src = s.stream_url;
-            tvAudio.play().catch(() => {});
-          }
-          if (s.is_playing && tvAudio.paused && tvAudio.src) {
-            tvAudio.play().catch(() => {});
-          } else if (!s.is_playing && !tvAudio.paused) {
-            tvAudio.pause();
-          }
-        }
-      } catch (e) {}
-    }
-
-    setInterval(sync, 1000);
-    sync();
-
-    // Auto unlock audio playback on any remote/screen click
-    document.addEventListener('click', () => {
-      if (tvAudio.paused && tvAudio.src) tvAudio.play().catch(() => {});
-    });
-  </script>
-</body>
-</html>"#;
-                            let html = html.replace("__CAPI_TOKEN__", &token);
-                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{}Content-Length: {}\r\n\r\n", cors, html.len()).as_bytes());
-                            if !is_head {
-                                let _ = stream.write_all(html.as_bytes());
-                            }
-                            return;
-                        }
-
-                        // ─── Media Control API ─────────────────────
-                        if path_and_query.starts_with("/api/") {
-                            let api_path =
-                                path_and_query.split('?').next().unwrap_or(path_and_query);
-                            let api_query = path_and_query
-                                .split_once('?')
-                                .map(|(_, query)| query)
-                                .unwrap_or("");
-                            match api_path {
-                                "/api/play-pause" => {
-                                    let _ = app.emit(
-                                        "mpris-command",
-                                        serde_json::json!({"action": "play-pause"}),
-                                    );
-                                    let body = b"{\"ok\":true}";
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n", cors, body.len()).as_bytes());
-                                    if !is_head {
-                                        let _ = stream.write_all(body);
-                                    }
-                                }
-                                "/api/next" => {
-                                    let _ = app.emit(
-                                        "mpris-command",
-                                        serde_json::json!({"action": "next"}),
-                                    );
-                                    let body = b"{\"ok\":true}";
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n", cors, body.len()).as_bytes());
-                                    if !is_head {
-                                        let _ = stream.write_all(body);
-                                    }
-                                }
-                                "/api/prev" => {
-                                    let _ = app.emit(
-                                        "mpris-command",
-                                        serde_json::json!({"action": "prev"}),
-                                    );
-                                    let body = b"{\"ok\":true}";
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n", cors, body.len()).as_bytes());
-                                    if !is_head {
-                                        let _ = stream.write_all(body);
-                                    }
-                                }
-                                "/api/volume" => {
-                                    let resp = if let Some(level_str) =
-                                        api_query.split("level=").nth(1)
-                                    {
-                                        if let Ok(level) =
-                                            level_str.split('&').next().unwrap_or("").parse::<f64>()
-                                        {
-                                            let _ = app.emit("mpris-command", serde_json::json!({"action": "volume", "level": level}));
-                                            "{\"ok\":true}"
-                                        } else {
-                                            "{\"ok\":false,\"error\":\"invalid volume\"}"
-                                        }
-                                    } else {
-                                        "{\"ok\":false,\"error\":\"missing level\"}"
-                                    };
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}", cors, resp.len(), resp).as_bytes());
-                                }
-                                "/api/seek" => {
-                                    let resp = if let Some(pos_str) =
-                                        api_query.split("position=").nth(1)
-                                    {
-                                        if let Ok(pos) =
-                                            pos_str.split('&').next().unwrap_or("").parse::<f64>()
-                                        {
-                                            let _ = app.emit("mpris-command", serde_json::json!({"action": "seek", "position": pos}));
-                                            "{\"ok\":true}"
-                                        } else {
-                                            "{\"ok\":false,\"error\":\"invalid position\"}"
-                                        }
-                                    } else {
-                                        "{\"ok\":false,\"error\":\"missing position\"}"
-                                    };
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}", cors, resp.len(), resp).as_bytes());
-                                }
-                                p if p == "/api/status" || p == "/api/state" => {
-                                    let guard = match media_state.lock() {
-                                        Ok(g) => g,
-                                        Err(_) => {
-                                            let err = b"{\"ok\":false,\"error\":\"lock failed\"}";
-                                            let _ = stream.write_all(format!("HTTP/1.1 500 Error\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n", cors, err.len()).as_bytes());
-                                            let _ = stream.write_all(err);
-                                            return;
-                                        }
-                                    };
-                                    let json = serde_json::to_string(&*guard).unwrap_or_default();
-                                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}", cors, json.len(), json).as_bytes());
-                                }
-                                _ => {
-                                    let err = b"{\"ok\":false,\"error\":\"unknown\"}";
-                                    let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n", cors, err.len()).as_bytes());
-                                    let _ = stream.write_all(err);
-                                }
-                            }
-                            return;
-                        }
-
-                        // ─── Image proxy: /image?url=... ───────────
-                        if path_and_query.starts_with("/image") {
-                            if let Some((_, rest)) = path_and_query.split_once("url=") {
-                                let encoded_url = rest.split('&').next().unwrap_or("");
-                                let img_url = match urlencoding::decode(encoded_url) {
-                                    Ok(d) => d.into_owned(),
-                                    Err(_) => encoded_url.to_string(),
-                                };
-                                if !is_allowed_image_url(&img_url) {
-                                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                    let _ = stream.write_all(resp.as_bytes());
-                                    return;
-                                }
-                                if let Ok(mut resp) = client.get(&img_url).send() {
-                                    let status = resp.status();
-                                    let content_type = resp
-                                        .headers()
-                                        .get("content-type")
-                                        .and_then(|h| h.to_str().ok())
-                                        .unwrap_or("image/jpeg");
-                                    let content_length = resp
-                                        .headers()
-                                        .get("content-length")
-                                        .and_then(|h| h.to_str().ok())
-                                        .unwrap_or("0");
-                                    let cache_control = resp
-                                        .headers()
-                                        .get("cache-control")
-                                        .and_then(|h| h.to_str().ok())
-                                        .unwrap_or("public, max-age=86400");
-                                    let status_line = format!(
-                                        "HTTP/1.1 {} {}\r\n",
-                                        status.as_u16(),
-                                        status.canonical_reason().unwrap_or("OK")
-                                    );
-                                    let response_headers = format!(
-                                            "{}Content-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n{}",
-                                            status_line, content_type, content_length, cache_control, cors
-                                        );
-                                    let _ = stream.write_all(response_headers.as_bytes());
-                                    if !is_head {
-                                        let mut buf = [0; 65536];
-                                        while let Ok(n) = resp.read(&mut buf) {
-                                            if n == 0 {
-                                                break;
-                                            }
-                                            if stream.write_all(&buf[..n]).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                    let _ = stream.write_all(resp.as_bytes());
-                                }
-                            } else {
-                                let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = stream.write_all(resp.as_bytes());
-                            }
-                            return;
-                        }
-
-                        // ─── Audio stream proxy: /play?url=... ─────
-                        if let Some((_, rest)) = path_and_query.split_once("url=") {
-                            let encoded_url = rest
-                                .split("&token=")
-                                .next()
-                                .unwrap_or(rest)
-                                .split('&')
-                                .next()
-                                .unwrap_or("");
-                            let decoded_url = match urlencoding::decode(encoded_url) {
-                                Ok(d) => d.into_owned(),
-                                Err(_) => encoded_url.to_string(),
-                            };
-                            if !is_allowed_play_url(&decoded_url) {
-                                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = stream.write_all(resp.as_bytes());
-                                return;
-                            }
-
-                            let mut range_header = None;
-                            for line in request.lines() {
-                                if line.to_lowercase().starts_with("range:") {
-                                    range_header = Some(line.to_string());
-                                }
-                            }
-                            println!(
-                                "[PROXY] Incoming request for url: {}",
-                                &decoded_url[..std::cmp::min(100, decoded_url.len())]
-                            );
-
-                            let wants_full = range_header.is_none();
-                            let (range_start, range_end, upstream_range) =
-                                parse_client_range(range_header.as_deref());
-
-                            // (b) Reintentar cuando upstream devuelve 206 con body vacío o falla la conexión inicial
-                            let mut initial_response = None;
-                            for attempt in 0..3 {
-                                let req = client.get(&decoded_url).header("Range", &upstream_range);
-                                if let Ok(resp) = req.send() {
-                                    let status = resp.status();
-                                    if status.is_success()
-                                        || status == reqwest::StatusCode::PARTIAL_CONTENT
-                                    {
-                                        initial_response = Some(resp);
-                                        break;
-                                    }
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    150 * (attempt + 1),
-                                ));
-                            }
-
-                            let mut response = match initial_response {
-                                Some(r) => r,
-                                None => {
-                                    let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                    let _ = stream.write_all(resp.as_bytes());
-                                    return;
-                                }
-                            };
-
-                            let status = response.status();
-                            let headers = response.headers();
-
-                            let content_type = headers
-                                .get("content-type")
-                                .and_then(|h| h.to_str().ok())
-                                .unwrap_or("audio/mp4");
-                            let upstream_length =
-                                headers.get("content-length").and_then(|h| h.to_str().ok());
-                            let content_range = headers
-                                .get("content-range")
-                                .and_then(|h| h.to_str().ok())
-                                .map(str::to_string);
-
-                            let (status_line, content_length, content_range) =
-                                if wants_full && status == reqwest::StatusCode::PARTIAL_CONTENT {
-                                    // `bytes=0-` devuelve el archivo completo como
-                                    // 206; se presenta como 200 para que WebKit
-                                    // no limite la duración al primer bloque.
-                                    let total = content_range
-                                        .as_deref()
-                                        .and_then(|value| value.rsplit('/').next())
-                                        .filter(|value| *value != "*")
-                                        .map(str::to_string)
-                                        .or_else(|| upstream_length.map(str::to_string));
-                                    ("HTTP/1.1 200 OK\r\n".to_string(), total, None)
-                                } else {
-                                    (
-                                        format!(
-                                            "HTTP/1.1 {} {}\r\n",
-                                            status.as_u16(),
-                                            status.canonical_reason().unwrap_or("OK")
-                                        ),
-                                        upstream_length.map(str::to_string),
-                                        content_range,
-                                    )
-                                };
-
-                            let mut response_headers = format!(
-                                "{}Content-Type: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n{}",
-                                status_line, content_type, cors
-                            );
-                            if let Some(ref length) = content_length {
-                                response_headers
-                                    .push_str(&format!("Content-Length: {}\r\n", length));
-                            }
-                            if let Some(ref range_val) = content_range {
-                                response_headers
-                                    .push_str(&format!("Content-Range: {}\r\n", range_val));
-                            }
-                            response_headers.push_str("\r\n");
-
-                            let _ = stream.set_nodelay(true);
-                            if stream.write_all(response_headers.as_bytes()).is_ok() {
-                                let _ = stream.flush();
-                                if !is_head {
-                                    let expected_bytes: Option<u64> = content_length
-                                        .as_deref()
-                                        .and_then(|l| l.parse::<u64>().ok());
-                                    let mut buf = [0; 65536];
-                                    let mut total_bytes: u64 = 0;
-                                    let mut consecutive_empty_resumes = 0;
-                                    let write_start = std::time::Instant::now();
-
-                                    loop {
-                                        let mut bytes_read = 0;
-                                        match response.read(&mut buf) {
-                                            Ok(n) => bytes_read = n,
-                                            Err(e) => {
-                                                println!("[PROXY] Read error from upstream: {}", e);
-                                            }
-                                        }
-
-                                        if bytes_read > 0 {
-                                            consecutive_empty_resumes = 0;
-                                            if stream.write_all(&buf[..bytes_read]).is_err() {
-                                                break;
-                                            }
-                                            let _ = stream.flush();
-                                            total_bytes += bytes_read as u64;
-                                        }
-
-                                        if let Some(expected) = expected_bytes {
-                                            if total_bytes >= expected {
-                                                break;
-                                            }
-                                        }
-
-                                        // Si el chunk upstream termina antes de alcanzar total_bytes == expected_bytes:
-                                        // (a) Validar total_bytes == Content-Length y continuar chunk con Range: bytes={siguiente}-
-                                        if bytes_read == 0 {
-                                            if let Some(expected) = expected_bytes {
-                                                if total_bytes < expected {
-                                                    let next_start =
-                                                        range_start.saturating_add(total_bytes);
-                                                    let resume_range = if let Some(re) = range_end {
-                                                        format!("bytes={}-{}", next_start, re)
-                                                    } else {
-                                                        format!("bytes={}-", next_start)
-                                                    };
-                                                    println!("[PROXY] Stream chunk ended at {}/{} bytes. Resuming upstream with Range: {}", total_bytes, expected, resume_range);
-
-                                                    // (b) Reintentar si upstream devuelve 206 con body vacío
-                                                    let mut resumed_resp = None;
-                                                    for attempt in 0..4 {
-                                                        let req = client
-                                                            .get(&decoded_url)
-                                                            .header("Range", &resume_range);
-                                                        if let Ok(r) = req.send() {
-                                                            let s = r.status();
-                                                            if s.is_success()
-                                                                || s == reqwest::StatusCode::PARTIAL_CONTENT
-                                                            {
-                                                                resumed_resp = Some(r);
-                                                                break;
-                                                            }
-                                                        }
-                                                        std::thread::sleep(
-                                                            std::time::Duration::from_millis(
-                                                                200 * (attempt + 1),
-                                                            ),
-                                                        );
-                                                    }
-
-                                                    if let Some(r) = resumed_resp {
-                                                        consecutive_empty_resumes += 1;
-                                                        if consecutive_empty_resumes >= 4 {
-                                                            println!("[PROXY] Upstream repeatedly returned empty body on resume, stopping.");
-                                                            break;
-                                                        }
-                                                        response = r;
-                                                        continue;
-                                                    } else {
-                                                        println!("[PROXY] Upstream resume failed after retries.");
-                                                        break;
-                                                    }
-                                                } else {
-                                                    break;
-                                                }
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    println!("[PROXY] Finished sending stream. Total bytes: {} | Time: {}ms", total_bytes, write_start.elapsed().as_millis());
-                                }
-                            }
-                            return;
-                        } else if let Some((_, rest)) = path_and_query.split_once("path=") {
-                            let encoded_path = rest.split('&').next().unwrap_or(rest);
-                            let decoded_str = match urlencoding::decode(encoded_path) {
-                                Ok(d) => d.into_owned(),
-                                Err(_) => encoded_path.to_string(),
-                            };
-
-                            let param_title = path_and_query
-                                .split("title=")
-                                .nth(1)
-                                .and_then(|s| s.split('&').next())
-                                .and_then(|s| urlencoding::decode(s).ok())
-                                .map(|s| s.into_owned());
-                            let param_artist = path_and_query
-                                .split("artist=")
-                                .nth(1)
-                                .and_then(|s| s.split('&').next())
-                                .and_then(|s| urlencoding::decode(s).ok())
-                                .map(|s| s.into_owned());
-
-                            let initial_path = std::path::PathBuf::from(&decoded_str);
-                            let mut resolved_path = initial_path.clone();
-                            let mut exists = resolved_path.is_file();
-
-                            // Si la ruta exacta no existe en disco, buscar recursivamente en Capi y en raíces locales (hasta 15 niveles de profundidad)
-                            if !exists {
-                                let target_filename = initial_path.file_name();
-                                let target_stem = initial_path.file_stem();
-
-                                if let Some(found) = find_audio_file_recursive(
-                                    &capi_dir_check,
-                                    target_filename,
-                                    target_stem,
-                                    param_title.as_deref(),
-                                    param_artist.as_deref(),
-                                    0,
-                                    15,
-                                ) {
-                                    resolved_path = found;
-                                    exists = true;
-                                } else {
-                                    for root_dir in roots.get_all() {
-                                        if let Some(found) = find_audio_file_recursive(
-                                            &root_dir,
-                                            target_filename,
-                                            target_stem,
-                                            param_title.as_deref(),
-                                            param_artist.as_deref(),
-                                            0,
-                                            15,
-                                        ) {
-                                            resolved_path = found;
-                                            exists = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-
-                            let file_path = resolved_path.as_path();
-                            let is_audio_ext = file_path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .map(|ext| {
-                                    let ext_lower = ext.to_lowercase();
-                                    ext_lower == "mp3"
-                                        || ext_lower == "wav"
-                                        || ext_lower == "ogg"
-                                        || ext_lower == "m4a"
-                                        || ext_lower == "flac"
-                                        || ext_lower == "aac"
-                                        || ext_lower == "webm"
-                                        || ext_lower == "opus"
-                                })
-                                .unwrap_or(false);
-                            let canonical = std::fs::canonicalize(file_path).ok();
-                            let under_root = canonical
-                                .as_ref()
-                                .map(|path| {
-                                    path.starts_with(&capi_dir_check) || roots.contains(path)
-                                })
-                                .unwrap_or(false);
-                            let is_allowed =
-                                exists && file_path.is_file() && is_audio_ext && under_root;
-                            if is_allowed {
-                                if let Ok(mut file) = File::open(file_path) {
-                                    let file_size = match file.metadata() {
-                                        Ok(m) => m.len(),
-                                        Err(_) => {
-                                            let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
-                                            return;
-                                        }
-                                    };
-
-                                    if file_size == 0 {
-                                        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                        let _ = stream.write_all(resp.as_bytes());
-                                        return;
-                                    }
-
-                                    let mut range_start = 0u64;
-                                    let mut range_end = file_size.saturating_sub(1);
-                                    let mut is_partial = false;
-
-                                    for line in request.lines() {
-                                        let line_lower = line.to_lowercase();
-                                        if line_lower.starts_with("range:") {
-                                            if let Some((_, range_part)) = line.split_once("bytes=")
-                                            {
-                                                let range_str = range_part.trim();
-                                                let range_parts: Vec<&str> =
-                                                    range_str.split('-').collect();
-                                                if let Ok(start) = range_parts[0].parse::<u64>() {
-                                                    if start >= file_size {
-                                                        let resp = format!(
-                                                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                                                file_size
-                                                            );
-                                                        let _ = stream.write_all(resp.as_bytes());
-                                                        return;
-                                                    }
-                                                    range_start = start;
-                                                    is_partial = true;
-                                                }
-                                                if range_parts.len() > 1
-                                                    && !range_parts[1].is_empty()
-                                                {
-                                                    if let Ok(end) = range_parts[1].parse::<u64>() {
-                                                        range_end =
-                                                            end.min(file_size.saturating_sub(1));
-                                                        if range_end < range_start {
-                                                            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                                            let _ =
-                                                                stream.write_all(resp.as_bytes());
-                                                            return;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    let content_length = range_end - range_start + 1;
-                                    let status_line = if is_partial {
-                                        "HTTP/1.1 206 Partial Content\r\n"
-                                    } else {
-                                        "HTTP/1.1 200 OK\r\n"
-                                    };
-
-                                    let ext = file_path
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .unwrap_or("")
-                                        .to_ascii_lowercase();
-                                    let mime_type = match ext.as_str() {
-                                        "m4a" => "audio/mp4",
-                                        "mp3" => "audio/mpeg",
-                                        "wav" => "audio/wav",
-                                        "ogg" => "audio/ogg",
-                                        "flac" => "audio/flac",
-                                        "aac" => "audio/aac",
-                                        "webm" => "audio/webm",
-                                        "opus" => "audio/opus",
-                                        _ => "application/octet-stream",
-                                    };
-
-                                    let mut response_headers = format!(
-                                            "{}Content-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n{}",
-                                            status_line, mime_type, content_length, cors
-                                        );
-
-                                    if is_partial {
-                                        response_headers.push_str(&format!(
-                                            "Content-Range: bytes {}-{}/{}\r\n",
-                                            range_start, range_end, file_size
-                                        ));
-                                    }
-
-                                    response_headers.push_str("\r\n");
-
-                                    if stream.write_all(response_headers.as_bytes()).is_ok() {
-                                        use std::io::Seek;
-                                        if file.seek(std::io::SeekFrom::Start(range_start)).is_ok()
-                                        {
-                                            let mut chunk = [0; 65536];
-                                            let mut remaining = content_length;
-                                            while remaining > 0 {
-                                                let to_read =
-                                                    std::cmp::min(remaining, chunk.len() as u64)
-                                                        as usize;
-                                                match file.read(&mut chunk[..to_read]) {
-                                                    Ok(0) => break,
-                                                    Ok(bytes_read) => {
-                                                        if stream
-                                                            .write_all(&chunk[..bytes_read])
-                                                            .is_err()
-                                                        {
-                                                            break;
-                                                        }
-                                                        remaining -= bytes_read as u64;
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    let response =
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(response.as_bytes());
-                }
+                handle_http_connection(stream, conn_ctx);
             });
         }
     });
@@ -1376,18 +1386,51 @@ async fn descargar_cancion(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = build_fast_download_client()?;
+    fast_download_url_to_part(&client, &url, &part_path, Some((&app, &track_id))).await?;
+
+    // Renombrado atómico a archivo final
+    std::fs::rename(&part_path, &dest_path)
+        .map_err(|e| format!("Error al mover archivo a ruta final: {}", e))?;
+
+    // Progreso final 100%
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            track_id: track_id.clone(),
+            progress: 100.0,
+        },
+    );
+
+    let absolute_path = dest_path
+        .to_str()
+        .ok_or_else(|| "Error convirtiendo la ruta final a texto".to_string())?
+        .to_string();
+
+    Ok(absolute_path)
+}
+
+fn build_fast_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(90))
         .pool_idle_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(10)
+        .pool_max_idle_per_host(24)
         .tcp_nodelay(true)
         .build()
-        .map_err(|e| format!("Error creando cliente HTTP: {}", e))?;
+        .map_err(|e| format!("Error creando cliente HTTP: {}", e))
+}
 
+async fn fast_download_url_to_part(
+    client: &reqwest::Client,
+    url: &str,
+    part_path: &std::path::Path,
+    progress_target: Option<(&tauri::AppHandle, &str)>,
+) -> Result<(), String> {
     // Sondear tamaño total y soporte de Range con una petición ultraligera de 1 byte
     let probe_res = client
-        .get(&url)
+        .get(url)
         .header("Range", "bytes=0-0")
         .header("Referer", "https://music.youtube.com/")
         .send()
@@ -1411,7 +1454,6 @@ async fn descargar_cancion(
             };
             (total > 0, total, None)
         } else if status.is_success() {
-            // El servidor ignora Range y envía el stream completo directamente
             let len = probe_res.content_length().unwrap_or(0);
             (false, len, Some(probe_res))
         } else {
@@ -1425,11 +1467,6 @@ async fn descargar_cancion(
     let last_emit_instant = Arc::new(Mutex::new(std::time::Instant::now()));
 
     if supports_range && total_size >= 512 * 1024 {
-        // ====================================================================
-        // MOTOR DE DESCARGA MULTI-SEGMENTO DE ALTA VELOCIDAD
-        // ====================================================================
-        // Divide el archivo en múltiples conexiones concurrentes (4 o 6),
-        // eliminando por completo el throttling de tasa de bits de YouTube Video CDN.
         let num_segments: u64 = if total_size > 12 * 1024 * 1024 {
             6
         } else if total_size > 2 * 1024 * 1024 {
@@ -1443,7 +1480,7 @@ async fn descargar_cancion(
             .read(true)
             .write(true)
             .truncate(true)
-            .open(&part_path)
+            .open(part_path)
             .map_err(|e| format!("No se pudo crear archivo temporal: {}", e))?;
         file.set_len(total_size)
             .map_err(|e| format!("No se pudo preasignar espacio para descarga: {}", e))?;
@@ -1456,12 +1493,11 @@ async fn descargar_cancion(
             let seg_start = seg_idx * segment_size;
             let seg_end = ((seg_idx + 1) * segment_size - 1).min(total_size - 1);
             let client = client.clone();
-            let url = url.clone();
+            let url = url.to_string();
             let shared_file = shared_file.clone();
             let downloaded_atomic = downloaded_atomic.clone();
             let last_emit_instant = last_emit_instant.clone();
-            let app = app.clone();
-            let track_id = track_id.clone();
+            let progress_app = progress_target.map(|(a, id)| (a.clone(), id.to_string()));
 
             handles.push(tokio::spawn(async move {
                 let mut downloaded_in_seg: u64 = 0;
@@ -1486,7 +1522,7 @@ async fn descargar_cancion(
                         Ok(r) if r.status().is_success() => r,
                         _ => {
                             attempts += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(400 * attempts))
+                            tokio::time::sleep(std::time::Duration::from_millis(350 * attempts))
                                 .await;
                             continue;
                         }
@@ -1523,29 +1559,32 @@ async fn descargar_cancion(
                                     .fetch_add(chunk_len, Ordering::Relaxed)
                                     + chunk_len;
 
-                                let should_emit = {
-                                    if let Ok(mut last) = last_emit_instant.lock() {
-                                        if last.elapsed() >= std::time::Duration::from_millis(80) {
-                                            *last = std::time::Instant::now();
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                };
+                                if let Some((ref app_h, ref tid)) = progress_app {
+                                    let should_emit = last_emit_instant
+                                        .lock()
+                                        .map(|mut last| {
+                                            if last.elapsed()
+                                                >= std::time::Duration::from_millis(80)
+                                            {
+                                                *last = std::time::Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
 
-                                if should_emit {
-                                    let pct =
-                                        ((total_dl as f64 / total_size as f64) * 100.0).min(99.0);
-                                    let _ = app.emit(
-                                        "download-progress",
-                                        DownloadProgress {
-                                            track_id: track_id.clone(),
-                                            progress: pct,
-                                        },
-                                    );
+                                    if should_emit {
+                                        let pct = ((total_dl as f64 / total_size as f64) * 100.0)
+                                            .min(99.0);
+                                        let _ = app_h.emit(
+                                            "download-progress",
+                                            DownloadProgress {
+                                                track_id: tid.clone(),
+                                                progress: pct,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -1557,7 +1596,7 @@ async fn descargar_cancion(
 
                     if stream_err {
                         attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(400 * attempts)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(350 * attempts)).await;
                     }
                 }
                 Ok(())
@@ -1568,11 +1607,11 @@ async fn descargar_cancion(
             match handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(part_path);
                     return Err(e);
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(part_path);
                     return Err(format!("Descarga de segmento interrumpida: {}", e));
                 }
             }
@@ -1582,23 +1621,20 @@ async fn descargar_cancion(
             let _ = f.flush();
         };
     } else {
-        // ====================================================================
-        // DESCARGA STREAMING OPTIMIZADA (FALLBACK)
-        // ====================================================================
         let mut file = std::io::BufWriter::with_capacity(
             256 * 1024,
             std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&part_path)
+                .open(part_path)
                 .map_err(|e| format!("No se pudo crear archivo temporal: {}", e))?,
         );
 
         let res = match immediate_stream {
             Some(r) => r,
             None => client
-                .get(&url)
+                .get(url)
                 .header("Referer", "https://music.youtube.com/")
                 .send()
                 .await
@@ -1618,37 +1654,38 @@ async fn descargar_cancion(
             match chunk_res {
                 Ok(chunk) => {
                     if let Err(e) = file.write_all(chunk.as_ref()) {
-                        let _ = std::fs::remove_file(&part_path);
+                        let _ = std::fs::remove_file(part_path);
                         return Err(format!("Error escribiendo datos: {}", e));
                     }
                     total_dl += chunk.len() as u64;
 
-                    let should_emit = {
-                        if let Ok(mut last) = last_emit_instant.lock() {
-                            if last.elapsed() >= std::time::Duration::from_millis(80) {
-                                *last = std::time::Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
+                    if let Some((app_h, tid)) = progress_target {
+                        let should_emit = last_emit_instant
+                            .lock()
+                            .map(|mut last| {
+                                if last.elapsed() >= std::time::Duration::from_millis(80) {
+                                    *last = std::time::Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
 
-                    if should_emit && stream_total > 0 {
-                        let pct = ((total_dl as f64 / stream_total as f64) * 100.0).min(99.0);
-                        let _ = app.emit(
-                            "download-progress",
-                            DownloadProgress {
-                                track_id: track_id.clone(),
-                                progress: pct,
-                            },
-                        );
+                        if should_emit && stream_total > 0 {
+                            let pct = ((total_dl as f64 / stream_total as f64) * 100.0).min(99.0);
+                            let _ = app_h.emit(
+                                "download-progress",
+                                DownloadProgress {
+                                    track_id: tid.to_string(),
+                                    progress: pct,
+                                },
+                            );
+                        }
                     }
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(part_path);
                     return Err(format!("Interrupción en stream de descarga: {}", e));
                 }
             }
@@ -1658,33 +1695,773 @@ async fn descargar_cancion(
             .map_err(|e| format!("Error al sincronizar archivo en disco: {}", e))?;
     }
 
-    // Validación post-descarga
-    let metadata = std::fs::metadata(&part_path)
+    let metadata = std::fs::metadata(part_path)
         .map_err(|e| format!("Fallo al validar metadatos del archivo: {}", e))?;
     if metadata.len() < 1024 || (total_size > 0 && metadata.len() != total_size) {
-        let _ = std::fs::remove_file(&part_path);
+        let _ = std::fs::remove_file(part_path);
         return Err("Descarga inválida: El archivo final está corrupto o incompleto".to_string());
     }
 
-    // Renombrado atómico a archivo final
-    std::fs::rename(&part_path, &dest_path)
-        .map_err(|e| format!("Error al mover archivo a ruta final: {}", e))?;
+    Ok(())
+}
 
-    // Progreso final 100%
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageTrackInput {
+    id: String,
+    title: String,
+    artist: String,
+    primary_artist: Option<String>,
+    existing_path: Option<String>,
+    folder: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageResult {
+    zip_path: String,
+    total_tracks: usize,
+    reused_count: usize,
+    downloaded_count: usize,
+    failed_tracks: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageProgress {
+    phase: String,
+    completed: usize,
+    total: usize,
+    reused_count: usize,
+    downloaded_count: usize,
+    failed_count: usize,
+    current_title: String,
+}
+
+fn resolve_track_clean_artist(track: &PackageTrackInput) -> String {
+    if let Some(ref pa) = track.primary_artist {
+        let trimmed = pa.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("desconocido") {
+            return sanitize_for_path(trimmed);
+        }
+    }
+    extract_primary_artist(&track.artist, &track.title)
+}
+
+fn build_capi_audio_index(
+    capi_dir: &std::path::Path,
+) -> std::collections::HashMap<String, PathBuf> {
+    let mut index = std::collections::HashMap::new();
+    if !capi_dir.exists() {
+        return index;
+    }
+    let mut files = Vec::new();
+    collect_all_audio_files_recursive(capi_dir, 0, 3, &mut files);
+    for path in files {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let norm = normalize_for_loose_match(stem);
+            if !norm.is_empty() {
+                index.entry(norm).or_insert(path);
+            }
+        }
+    }
+    index
+}
+
+fn resolve_existing_audio_path_with_index(
+    capi_dir: &std::path::Path,
+    index: &std::collections::HashMap<String, PathBuf>,
+    track: &PackageTrackInput,
+) -> Option<PathBuf> {
+    if let Some(ref existing) = track.existing_path {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            let clean_existing = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+            let p = PathBuf::from(clean_existing);
+            if p.is_file()
+                && std::fs::metadata(&p)
+                    .map(|m| m.len() > 1024)
+                    .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+    }
+
+    if track.id.starts_with("file://") || track.id.starts_with('/') {
+        let raw = track.id.strip_prefix("file://").unwrap_or(&track.id);
+        let p = PathBuf::from(raw);
+        if p.is_file()
+            && std::fs::metadata(&p)
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+
+    if !capi_dir.exists() {
+        return None;
+    }
+
+    let clean_artist = resolve_track_clean_artist(track);
+    let clean_title = sanitize_for_path(&track.title);
+    let artist_dir = capi_dir.join(&clean_artist);
+    let base = format!("{} - {}", clean_artist, clean_title);
+
+    for ext in ["m4a", "webm", "mp3", "opus", "flac", "ogg", "aac", "wav"] {
+        let candidate = artist_dir.join(format!("{}.{}", base, ext));
+        if candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false)
+        {
+            return Some(candidate);
+        }
+    }
+
+    let norm_stem = normalize_for_loose_match(&base);
+    if let Some(found) = index.get(&norm_stem) {
+        if found.is_file()
+            && std::fs::metadata(found)
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false)
+        {
+            return Some(found.clone());
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+fn resolve_existing_audio_path(
+    capi_dir: &std::path::Path,
+    track: &PackageTrackInput,
+) -> Option<PathBuf> {
+    let index = build_capi_audio_index(capi_dir);
+    resolve_existing_audio_path_with_index(capi_dir, &index, track)
+}
+
+fn unique_zip_dest_path(dir: &std::path::Path, base_name: &str) -> PathBuf {
+    let clean_base = sanitize_for_path(base_name);
+    let stem = if clean_base.is_empty() {
+        "Capi_Paquete".to_string()
+    } else {
+        clean_base
+    };
+    let first = dir.join(format!("{}.zip", stem));
+    if !first.exists() {
+        return first;
+    }
+    for i in 1..1000 {
+        let candidate = dir.join(format!("{} ({}).zip", stem, i));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{}-{}.zip", stem, uuid::Uuid::new_v4()))
+}
+
+fn compute_file_crc32_and_size(path: &std::path::Path) -> Result<(u32, u32), String> {
+    let mut src =
+        File::open(path).map_err(|e| format!("No se pudo abrir '{}': {}", path.display(), e))?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("Error leyendo '{}': {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let size_u32 = u32::try_from(total).map_err(|_| {
+        format!(
+            "El archivo '{}' excede 4 GiB para ZIP estándar",
+            path.display()
+        )
+    })?;
+    Ok((hasher.finalize(), size_u32))
+}
+
+fn write_stored_zip_with_progress<F>(
+    zip_path: &std::path::Path,
+    entries: &[(String, PathBuf)],
+    mut on_entry: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    struct PreparedEntry {
+        name_bytes: Vec<u8>,
+        src_path: PathBuf,
+        crc32: u32,
+        size: u32,
+    }
+    struct CentralRecord {
+        name_bytes: Vec<u8>,
+        crc32: u32,
+        size: u32,
+        local_header_offset: u32,
+    }
+
+    // 1. Calcular CRC32 por hardware en paralelo una sola vez por ruta única
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    let mut path_to_idx: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    for (_, src_path) in entries {
+        if !path_to_idx.contains_key(src_path) {
+            let idx = unique_paths.len();
+            path_to_idx.insert(src_path.clone(), idx);
+            unique_paths.push(src_path.clone());
+        }
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, unique_paths.len().max(1));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut crc_results: Vec<Option<Result<(u32, u32), String>>> =
+        (0..unique_paths.len()).map(|_| None).collect();
+    let results_mutex = Mutex::new(&mut crc_results);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= unique_paths.len() {
+                    break;
+                }
+                let res = compute_file_crc32_and_size(&unique_paths[idx]);
+                if let Ok(mut guard) = results_mutex.lock() {
+                    guard[idx] = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut unique_meta: Vec<(u32, u32)> = Vec::with_capacity(unique_paths.len());
+    for res_opt in crc_results.iter_mut() {
+        let pair = res_opt
+            .take()
+            .unwrap_or_else(|| Err("Error interno calculando CRC32".to_string()))?;
+        unique_meta.push(pair);
+    }
+
+    let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entries.len());
+    for (entry_name, src_path) in entries {
+        let u_idx = path_to_idx[src_path];
+        let (crc32, size) = unique_meta[u_idx];
+        let name_bytes = entry_name.as_bytes().to_vec();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err("Nombre de archivo demasiado largo para ZIP".to_string());
+        }
+        prepared.push(PreparedEntry {
+            name_bytes,
+            src_path: src_path.clone(),
+            crc32,
+            size,
+        });
+    }
+
+    // 2. Escribir todo el archivo ZIP secuencialmente en una sola pasada con buffer de 4 MiB
+    let raw_file =
+        File::create(zip_path).map_err(|e| format!("No se pudo crear el archivo ZIP: {}", e))?;
+    let mut writer = std::io::BufWriter::with_capacity(4 * 1024 * 1024, raw_file);
+    let mut central_records: Vec<CentralRecord> = Vec::with_capacity(prepared.len());
+    let mut current_offset: u64 = 0;
+    let mut copy_buf = vec![0u8; 1024 * 1024];
+    let total_entries = prepared.len();
+
+    for (idx, entry) in prepared.into_iter().enumerate() {
+        let name_len = entry.name_bytes.len() as u16;
+        let local_offset_u32 = u32::try_from(current_offset)
+            .map_err(|_| "El archivo ZIP excede el límite de 4 GiB".to_string())?;
+
+        let mut local_header = [0u8; 30];
+        local_header[0..4].copy_from_slice(&0x04034b50u32.to_le_bytes());
+        local_header[4..6].copy_from_slice(&20u16.to_le_bytes());
+        local_header[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8
+        local_header[8..10].copy_from_slice(&0u16.to_le_bytes()); // STORE
+        local_header[10..12].copy_from_slice(&0u16.to_le_bytes());
+        local_header[12..14].copy_from_slice(&0x5421u16.to_le_bytes());
+        local_header[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        local_header[18..22].copy_from_slice(&entry.size.to_le_bytes());
+        local_header[22..26].copy_from_slice(&entry.size.to_le_bytes());
+        local_header[26..28].copy_from_slice(&name_len.to_le_bytes());
+        local_header[28..30].copy_from_slice(&0u16.to_le_bytes());
+
+        writer
+            .write_all(&local_header)
+            .and_then(|_| writer.write_all(&entry.name_bytes))
+            .map_err(|e| format!("Error escribiendo cabecera ZIP: {}", e))?;
+
+        let mut src = File::open(&entry.src_path)
+            .map_err(|e| format!("No se pudo abrir '{}': {}", entry.src_path.display(), e))?;
+        let mut written_bytes: u64 = 0;
+        loop {
+            let n = src
+                .read(&mut copy_buf)
+                .map_err(|e| format!("Error leyendo '{}': {}", entry.src_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&copy_buf[..n])
+                .map_err(|e| format!("Error escribiendo en ZIP: {}", e))?;
+            written_bytes += n as u64;
+        }
+
+        current_offset += 30 + (entry.name_bytes.len() as u64) + written_bytes;
+        let entry_label = String::from_utf8_lossy(&entry.name_bytes).to_string();
+        central_records.push(CentralRecord {
+            name_bytes: entry.name_bytes,
+            crc32: entry.crc32,
+            size: entry.size,
+            local_header_offset: local_offset_u32,
+        });
+        on_entry(idx + 1, total_entries, &entry_label);
+    }
+
+    let cd_start = current_offset;
+    let mut cd_size: u64 = 0;
+    for rec in &central_records {
+        let name_len = rec.name_bytes.len() as u16;
+        let mut cd = [0u8; 46];
+        cd[0..4].copy_from_slice(&0x02014b50u32.to_le_bytes());
+        cd[4..6].copy_from_slice(&20u16.to_le_bytes());
+        cd[6..8].copy_from_slice(&20u16.to_le_bytes());
+        cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+        cd[10..12].copy_from_slice(&0u16.to_le_bytes());
+        cd[12..14].copy_from_slice(&0u16.to_le_bytes());
+        cd[14..16].copy_from_slice(&0x5421u16.to_le_bytes());
+        cd[16..20].copy_from_slice(&rec.crc32.to_le_bytes());
+        cd[20..24].copy_from_slice(&rec.size.to_le_bytes());
+        cd[24..28].copy_from_slice(&rec.size.to_le_bytes());
+        cd[28..30].copy_from_slice(&name_len.to_le_bytes());
+        cd[42..46].copy_from_slice(&rec.local_header_offset.to_le_bytes());
+
+        writer
+            .write_all(&cd)
+            .and_then(|_| writer.write_all(&rec.name_bytes))
+            .map_err(|e| format!("Error escribiendo directorio central ZIP: {}", e))?;
+        cd_size += 46 + rec.name_bytes.len() as u64;
+    }
+
+    let count_u16 = u16::try_from(central_records.len())
+        .map_err(|_| "Demasiados archivos para ZIP estándar".to_string())?;
+    let cd_size_u32 = u32::try_from(cd_size)
+        .map_err(|_| "Directorio central ZIP demasiado grande".to_string())?;
+    let cd_offset_u32 =
+        u32::try_from(cd_start).map_err(|_| "Offset de directorio ZIP excede 4 GiB".to_string())?;
+
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x06054b50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&count_u16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&count_u16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size_u32.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset_u32.to_le_bytes());
+
+    writer
+        .write_all(&eocd)
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("Error finalizando archivo ZIP: {}", e))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_stored_zip(
+    zip_path: &std::path::Path,
+    entries: &[(String, PathBuf)],
+) -> Result<(), String> {
+    write_stored_zip_with_progress(zip_path, entries, |_, _, _| {})
+}
+
+async fn download_track_for_package(
+    engine: &Engine,
+    client: &reqwest::Client,
+    track_id: &str,
+    temp_dir: &std::path::Path,
+    idx: usize,
+) -> Result<PathBuf, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let stream_res = if attempt == 0 {
+            engine.stream(track_id).await
+        } else {
+            engine.stream_fresh(track_id).await
+        };
+
+        let stream_info = match stream_res {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = format!("Error resolviendo stream: {}", e);
+                tokio::time::sleep(std::time::Duration::from_millis(350 * (attempt as u64 + 1)))
+                    .await;
+                continue;
+            }
+        };
+
+        let url = stream_info.url;
+        let ext = if url.contains("mime=audio%2Fmp4")
+            || url.contains("mime=audio/mp4")
+            || url.contains("mime=audio%2Fm4a")
+            || stream_info.mime.contains("mp4")
+        {
+            "m4a"
+        } else {
+            "webm"
+        };
+
+        let part_path = temp_dir.join(format!(
+            "track_{}_{}.part",
+            idx,
+            sanitize_for_path(track_id)
+        ));
+        let final_path = temp_dir.join(format!(
+            "track_{}_{}.{}",
+            idx,
+            sanitize_for_path(track_id),
+            ext
+        ));
+
+        match fast_download_url_to_part(client, &url, &part_path, None).await {
+            Ok(()) => {
+                std::fs::rename(&part_path, &final_path)
+                    .map_err(|e| format!("Error moviendo temporal: {}", e))?;
+                return Ok(final_path);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                last_err = e;
+                tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1)))
+                    .await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn empaquetar_canciones(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Arc<Engine>>,
+    tracks: Vec<PackageTrackInput>,
+    package_name: String,
+) -> Result<PackageResult, String> {
+    if tracks.is_empty() {
+        return Err("No hay canciones para empaquetar.".to_string());
+    }
+
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("No se pudo resolver el directorio de la app: {}", e))?;
+    let capi_dir = app_data.join("Capi");
+
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|_| app_data.clone());
+    if !downloads_dir.exists() {
+        std::fs::create_dir_all(&downloads_dir)
+            .map_err(|e| format!("No se pudo crear la carpeta de Descargas: {}", e))?;
+    }
+
+    let total_tracks = tracks.len();
     let _ = app.emit(
-        "download-progress",
-        DownloadProgress {
-            track_id: track_id.clone(),
-            progress: 100.0,
+        "package-progress",
+        PackageProgress {
+            phase: "resolving".to_string(),
+            completed: 0,
+            total: total_tracks,
+            reused_count: 0,
+            downloaded_count: 0,
+            failed_count: 0,
+            current_title: "Analizando archivos locales...".to_string(),
         },
     );
 
-    let absolute_path = dest_path
+    let temp_dir = std::env::temp_dir().join(format!("capi-pkg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("No se pudo crear directorio temporal: {}", e))?;
+
+    // Indexar el directorio de descargas de la app una sola vez
+    let capi_dir_clone = capi_dir.clone();
+    let audio_index = tokio::task::spawn_blocking(move || build_capi_audio_index(&capi_dir_clone))
+        .await
+        .unwrap_or_default();
+
+    struct RequestedEntry {
+        folder: Option<String>,
+        display_stem: String,
+        track_id: String,
+        title: String,
+    }
+
+    let mut requested_entries: Vec<RequestedEntry> = Vec::with_capacity(total_tracks);
+    let mut unique_ready_map: std::collections::HashMap<String, PathBuf> =
+        std::collections::HashMap::new();
+    let mut unique_missing: Vec<(usize, PackageTrackInput)> = Vec::new();
+    let mut seen_unique_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, trk) in tracks.into_iter().enumerate() {
+        let clean_artist = resolve_track_clean_artist(&trk);
+        let clean_title = sanitize_for_path(&trk.title);
+        let display_stem = format!("{} - {}", clean_artist, clean_title);
+        let folder = trk
+            .folder
+            .as_deref()
+            .map(sanitize_for_path)
+            .filter(|f| !f.is_empty());
+
+        requested_entries.push(RequestedEntry {
+            folder,
+            display_stem,
+            track_id: trk.id.clone(),
+            title: trk.title.clone(),
+        });
+
+        if seen_unique_ids.insert(trk.id.clone()) {
+            if let Some(existing_path) =
+                resolve_existing_audio_path_with_index(&capi_dir, &audio_index, &trk)
+            {
+                unique_ready_map.insert(trk.id.clone(), existing_path);
+            } else {
+                unique_missing.push((idx, trk));
+            }
+        }
+    }
+
+    let unique_total = seen_unique_ids.len();
+    let reused_count = unique_ready_map.len();
+    let reused_atomic = Arc::new(AtomicU64::new(reused_count as u64));
+    let downloaded_atomic = Arc::new(AtomicU64::new(0));
+    let failed_atomic = Arc::new(AtomicU64::new(0));
+
+    let _ = app.emit(
+        "package-progress",
+        PackageProgress {
+            phase: if unique_missing.is_empty() {
+                "zipping".to_string()
+            } else {
+                "downloading".to_string()
+            },
+            completed: reused_count,
+            total: unique_total,
+            reused_count,
+            downloaded_count: 0,
+            failed_count: 0,
+            current_title: unique_missing
+                .first()
+                .map(|(_, t)| t.title.clone())
+                .unwrap_or_else(|| "Preparando archivo ZIP...".to_string()),
+        },
+    );
+
+    // FASE 1: Descargar en paralelo las canciones únicas faltantes usando multi-segmento HTTP Range
+    let mut downloaded_map: std::collections::HashMap<String, PathBuf> =
+        std::collections::HashMap::new();
+    let mut failed_by_id: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if !unique_missing.is_empty() {
+        let client = build_fast_download_client()?;
+        let track_concurrency = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(track_concurrency));
+        let engine_arc = engine.inner().clone();
+
+        let tasks = unique_missing.into_iter().map(|(idx, trk)| {
+            let app_h = app.clone();
+            let eng = engine_arc.clone();
+            let cli = client.clone();
+            let tmp = temp_dir.clone();
+            let sem = semaphore.clone();
+            let r_cnt = reused_atomic.clone();
+            let d_cnt = downloaded_atomic.clone();
+            let f_cnt = failed_atomic.clone();
+            async move {
+                let res = match sem.acquire().await {
+                    Ok(_permit) => download_track_for_package(&eng, &cli, &trk.id, &tmp, idx).await,
+                    Err(e) => Err(format!("Error de concurrencia: {}", e)),
+                };
+
+                match &res {
+                    Ok(_) => {
+                        d_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        f_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
+                let rc = r_cnt.load(Ordering::Relaxed) as usize;
+                let dc = d_cnt.load(Ordering::Relaxed) as usize;
+                let fc = f_cnt.load(Ordering::Relaxed) as usize;
+                let _ = app_h.emit(
+                    "package-progress",
+                    PackageProgress {
+                        phase: "downloading".to_string(),
+                        completed: rc + dc + fc,
+                        total: unique_total,
+                        reused_count: rc,
+                        downloaded_count: dc,
+                        failed_count: fc,
+                        current_title: trk.title.clone(),
+                    },
+                );
+
+                (trk.id, trk.title, res)
+            }
+        });
+
+        let outcomes = futures_util::future::join_all(tasks).await;
+        for (track_id, title, res) in outcomes {
+            match res {
+                Ok(path) => {
+                    downloaded_map.insert(track_id, path);
+                }
+                Err(err) => {
+                    eprintln!("[Empaquetar] Falló para '{}': {}", title, err);
+                    failed_by_id.insert(track_id);
+                }
+            }
+        }
+    }
+
+    let downloaded_count = downloaded_map.len();
+    let mut zip_entries: Vec<(String, PathBuf)> = Vec::with_capacity(requested_entries.len());
+    let mut used_names = std::collections::HashSet::new();
+    let mut failed_tracks: Vec<String> = Vec::new();
+
+    for req in requested_entries {
+        let path_opt = unique_ready_map
+            .get(&req.track_id)
+            .or_else(|| downloaded_map.get(&req.track_id));
+
+        if let Some(path) = path_opt {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("m4a");
+            let base_entry = match &req.folder {
+                Some(f) => format!("{}/{}", f, req.display_stem),
+                None => req.display_stem.clone(),
+            };
+            let mut entry_name = format!("{}.{}", base_entry, ext);
+            let mut suffix = 2usize;
+            while !used_names.insert(entry_name.to_lowercase()) {
+                entry_name = format!("{} ({}).{}", base_entry, suffix, ext);
+                suffix += 1;
+            }
+            zip_entries.push((entry_name, path.clone()));
+        } else if failed_by_id.contains(&req.track_id) {
+            failed_tracks.push(req.title);
+        }
+    }
+
+    if zip_entries.is_empty() {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        return Err("No se pudo obtener ningún archivo de audio para empaquetar.".to_string());
+    }
+
+    // FASE 2: Empaquetar todos los archivos en .zip aprovechando todos los núcleos de CPU
+    let zip_total = zip_entries.len();
+    let failed_count = failed_tracks.len();
+    let _ = app.emit(
+        "package-progress",
+        PackageProgress {
+            phase: "zipping".to_string(),
+            completed: 0,
+            total: zip_total,
+            reused_count,
+            downloaded_count,
+            failed_count,
+            current_title: "Calculando CRC32 y creando ZIP...".to_string(),
+        },
+    );
+
+    let final_zip_path = unique_zip_dest_path(&downloads_dir, &package_name);
+    let part_zip_path = downloads_dir.join(format!(
+        ".{}.part",
+        final_zip_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("capi-package.zip")
+    ));
+
+    let app_zip = app.clone();
+    let write_res = tokio::task::spawn_blocking({
+        let part = part_zip_path.clone();
+        move || {
+            write_stored_zip_with_progress(&part, &zip_entries, |done, tot, label| {
+                let _ = app_zip.emit(
+                    "package-progress",
+                    PackageProgress {
+                        phase: "zipping".to_string(),
+                        completed: done,
+                        total: tot,
+                        reused_count,
+                        downloaded_count,
+                        failed_count,
+                        current_title: label.to_string(),
+                    },
+                );
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("Error interno al crear ZIP: {}", e))?;
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&part_zip_path);
+        return Err(e);
+    }
+
+    std::fs::rename(&part_zip_path, &final_zip_path)
+        .map_err(|e| format!("Error al guardar el archivo ZIP final: {}", e))?;
+
+    let zip_path_str = final_zip_path
         .to_str()
-        .ok_or_else(|| "Error convirtiendo la ruta final a texto".to_string())?
+        .ok_or_else(|| "No se pudo convertir la ruta del ZIP a texto.".to_string())?
         .to_string();
 
-    Ok(absolute_path)
+    let _ = app.emit(
+        "package-progress",
+        PackageProgress {
+            phase: "done".to_string(),
+            completed: zip_total,
+            total: zip_total,
+            reused_count,
+            downloaded_count,
+            failed_count,
+            current_title: final_zip_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("paquete.zip")
+                .to_string(),
+        },
+    );
+
+    Ok(PackageResult {
+        zip_path: zip_path_str,
+        total_tracks,
+        reused_count,
+        downloaded_count,
+        failed_tracks,
+    })
 }
 
 #[tauri::command]
@@ -1867,7 +2644,7 @@ fn is_allowed_play_url(raw: &str) -> bool {
     )
 }
 
-fn is_allowed_image_url(raw: &str) -> bool {
+pub(crate) fn is_allowed_image_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw) else {
         return false;
     };
@@ -1884,668 +2661,6 @@ fn is_allowed_image_url(raw: &str) -> bool {
                 || host == "ggpht.com"
                 || host.ends_with(".ggpht.com")
     )
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct DispositivoCastDTO {
-    pub id: String,
-    pub name: String,
-    pub r#type: String,
-    pub model: String,
-    pub ip: String,
-    pub port: u16,
-    pub location: Option<String>,
-    pub control_url: Option<String>,
-}
-
-fn resolver_ip_local_para_tv(target_ip: &str) -> String {
-    if let Ok(target_addr) = format!("{}:80", target_ip).parse::<std::net::SocketAddr>() {
-        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if socket.connect(target_addr).is_ok() {
-                if let Ok(local) = socket.local_addr() {
-                    return local.ip().to_string();
-                }
-            }
-        }
-    }
-    "127.0.0.1".to_string()
-}
-
-fn get_local_subnet_ips() -> (String, Vec<String>) {
-    let mut local_ip = "127.0.0.1".to_string();
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = socket.local_addr() {
-                local_ip = addr.ip().to_string();
-            }
-        }
-    }
-
-    let mut ips = Vec::new();
-    let parts: Vec<&str> = local_ip.split('.').collect();
-    if parts.len() == 4 {
-        let prefix = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
-        for i in 1..=254 {
-            ips.push(format!("{}.{}", prefix, i));
-        }
-    }
-    (local_ip, ips)
-}
-
-#[tauri::command]
-async fn descubrir_dispositivos_cast() -> Result<Vec<DispositivoCastDTO>, String> {
-    let mut devices: Vec<DispositivoCastDTO> = Vec::new();
-    let mut seen_ips: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // 1. SSDP Discovery via UDP broadcast / multicast
-    let ssdp_requests = [
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n",
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n",
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n",
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n",
-    ];
-
-    if let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-        let _ = socket.set_broadcast(true);
-        if let Ok(target_addr) = "239.255.255.250:1900".parse::<std::net::SocketAddr>() {
-            for req in ssdp_requests {
-                let _ = socket.send_to(req.as_bytes(), target_addr).await;
-            }
-
-            let mut buf = [0u8; 4096];
-            let start = std::time::Instant::now();
-            let timeout_dur = std::time::Duration::from_millis(1600);
-
-            while start.elapsed() < timeout_dur {
-                let remaining = timeout_dur.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-
-                if let Ok(Ok((len, peer))) =
-                    tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await
-                {
-                    if let Ok(resp_str) = std::str::from_utf8(&buf[..len]) {
-                        let mut location: Option<String> = None;
-
-                        for line in resp_str.lines() {
-                            let lower = line.to_lowercase();
-                            if lower.starts_with("location:") {
-                                location = Some(line[9..].trim().to_string());
-                            }
-                        }
-
-                        let ip = peer.ip().to_string();
-                        if !seen_ips.contains(&ip) {
-                            seen_ips.insert(ip.clone());
-                            let mut dev_name = format!("Smart TV ({})", ip);
-                            let mut dev_type = "smart_tv".to_string();
-                            let mut dev_model = "Dispositivo de red".to_string();
-                            let mut control_url: Option<String> = None;
-
-                            if let Some(loc) = &location {
-                                if let Ok(client) = reqwest::Client::builder()
-                                    .timeout(std::time::Duration::from_millis(700))
-                                    .build()
-                                {
-                                    if let Ok(xml_resp) = client.get(loc).send().await {
-                                        if let Ok(xml_body) = xml_resp.text().await {
-                                            if let Some(s) = xml_body.find("<friendlyName>") {
-                                                if let Some(e) =
-                                                    xml_body[s..].find("</friendlyName>")
-                                                {
-                                                    dev_name =
-                                                        xml_body[s + 14..s + e].trim().to_string();
-                                                }
-                                            }
-                                            if let Some(s) = xml_body.find("<modelName>") {
-                                                if let Some(e) = xml_body[s..].find("</modelName>")
-                                                {
-                                                    dev_model =
-                                                        xml_body[s + 11..s + e].trim().to_string();
-                                                }
-                                            }
-                                            if let Some(av_idx) = xml_body
-                                                .find("urn:schemas-upnp-org:service:AVTransport:1")
-                                            {
-                                                if let Some(ctrl_start) =
-                                                    xml_body[av_idx..].find("<controlURL>")
-                                                {
-                                                    if let Some(ctrl_end) = xml_body
-                                                        [av_idx + ctrl_start..]
-                                                        .find("</controlURL>")
-                                                    {
-                                                        let raw_ctrl =
-                                                            xml_body[av_idx + ctrl_start + 12
-                                                                ..av_idx + ctrl_start + ctrl_end]
-                                                                .trim();
-                                                        if raw_ctrl.starts_with("http") {
-                                                            control_url =
-                                                                Some(raw_ctrl.to_string());
-                                                        } else {
-                                                            let base = if let Ok(parsed_url) =
-                                                                reqwest::Url::parse(loc)
-                                                            {
-                                                                format!(
-                                                                    "{}://{}:{}",
-                                                                    parsed_url.scheme(),
-                                                                    parsed_url
-                                                                        .host_str()
-                                                                        .unwrap_or(&ip),
-                                                                    parsed_url
-                                                                        .port_or_known_default()
-                                                                        .unwrap_or(peer.port())
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "http://{}:{}",
-                                                                    ip,
-                                                                    peer.port()
-                                                                )
-                                                            };
-                                                            let formatted_ctrl =
-                                                                if raw_ctrl.starts_with('/') {
-                                                                    format!("{}{}", base, raw_ctrl)
-                                                                } else {
-                                                                    format!("{}/{}", base, raw_ctrl)
-                                                                };
-                                                            control_url = Some(formatted_ctrl);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            let name_lower = dev_name.to_lowercase();
-                            if name_lower.contains("chromecast")
-                                || name_lower.contains("google cast")
-                            {
-                                dev_type = "chromecast".to_string();
-                            } else if name_lower.contains("android tv")
-                                || name_lower.contains("google tv")
-                                || name_lower.contains("bravia")
-                            {
-                                dev_type = "android_tv".to_string();
-                            } else if name_lower.contains("nest")
-                                || name_lower.contains("speaker")
-                                || name_lower.contains("audio")
-                                || name_lower.contains("sonos")
-                            {
-                                dev_type = "speaker".to_string();
-                            } else if name_lower.contains("samsung")
-                                || name_lower.contains("lg")
-                                || name_lower.contains("roku")
-                                || name_lower.contains("tizen")
-                                || name_lower.contains("webos")
-                            {
-                                dev_type = "smart_tv".to_string();
-                            }
-
-                            devices.push(DispositivoCastDTO {
-                                id: format!("{}_{}", ip, peer.port()),
-                                name: dev_name,
-                                r#type: dev_type,
-                                model: dev_model,
-                                ip,
-                                port: peer.port(),
-                                location,
-                                control_url,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. High-speed concurrent subnet scan for Smart TVs & Chromecasts
-    let (my_ip, subnet_ips) = get_local_subnet_ips();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(600))
-        .build()
-        .unwrap_or_default();
-
-    let mut scan_tasks = Vec::new();
-    for ip in subnet_ips {
-        if ip == my_ip || seen_ips.contains(&ip) {
-            continue;
-        }
-        let client_clone = client.clone();
-        scan_tasks.push(tokio::spawn(async move {
-            let ports = [8008, 8001, 8060, 3000, 7676, 49152, 49153, 52235, 1400];
-            for port in ports {
-                let addr: Result<std::net::SocketAddr, _> = format!("{}:{}", ip, port).parse();
-                if let Ok(sa) = addr {
-                    if let Ok(Ok(_)) = tokio::time::timeout(
-                        std::time::Duration::from_millis(180),
-                        tokio::net::TcpStream::connect(&sa),
-                    )
-                    .await
-                    {
-                        // Check Chromecast / Google Cast (8008)
-                        if port == 8008 {
-                            let eureka_url = format!("http://{}:8008/setup/eureka_info", ip);
-                            if let Ok(resp) = client_clone.get(&eureka_url).send().await {
-                                if let Ok(text) = resp.text().await {
-                                    if let Ok(json_val) =
-                                        serde_json::from_str::<serde_json::Value>(&text)
-                                    {
-                                        let name = json_val
-                                            .get("name")
-                                            .and_then(|n| n.as_str())
-                                            .unwrap_or("Chromecast / Google TV")
-                                            .to_string();
-                                        let model = json_val
-                                            .get("device_info")
-                                            .and_then(|d| d.get("model_name"))
-                                            .and_then(|m| m.as_str())
-                                            .unwrap_or("Chromecast")
-                                            .to_string();
-                                        return Some(DispositivoCastDTO {
-                                            id: format!("{}_{}", ip, port),
-                                            name,
-                                            r#type: "chromecast".to_string(),
-                                            model,
-                                            ip: ip.clone(),
-                                            port,
-                                            location: Some(eureka_url),
-                                            control_url: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        // Check Samsung Smart TV (8001)
-                        if port == 8001 {
-                            let samsung_url = format!("http://{}:8001/api/v2/", ip);
-                            if let Ok(resp) = client_clone.get(&samsung_url).send().await {
-                                if let Ok(text) = resp.text().await {
-                                    if let Ok(json_val) =
-                                        serde_json::from_str::<serde_json::Value>(&text)
-                                    {
-                                        let name = json_val
-                                            .get("name")
-                                            .and_then(|n| n.as_str())
-                                            .unwrap_or("Samsung Smart TV")
-                                            .to_string();
-                                        let model = json_val
-                                            .get("device")
-                                            .and_then(|d| d.get("modelName"))
-                                            .and_then(|m| m.as_str())
-                                            .unwrap_or("Samsung Tizen")
-                                            .to_string();
-                                        return Some(DispositivoCastDTO {
-                                            id: format!("{}_{}", ip, port),
-                                            name,
-                                            r#type: "smart_tv".to_string(),
-                                            model,
-                                            ip: ip.clone(),
-                                            port,
-                                            location: Some(samsung_url),
-                                            control_url: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        // Check Roku TV (8060)
-                        if port == 8060 {
-                            let roku_url = format!("http://{}:8060/query/device-info", ip);
-                            if let Ok(resp) = client_clone.get(&roku_url).send().await {
-                                if let Ok(xml) = resp.text().await {
-                                    let mut name = "Roku TV".to_string();
-                                    if let Some(s) = xml.find("<friendly-device-name>") {
-                                        if let Some(e) = xml[s..].find("</friendly-device-name>") {
-                                            name = xml[s + 22..s + e].trim().to_string();
-                                        }
-                                    }
-                                    return Some(DispositivoCastDTO {
-                                        id: format!("{}_{}", ip, port),
-                                        name,
-                                        r#type: "smart_tv".to_string(),
-                                        model: "Roku OS".to_string(),
-                                        ip: ip.clone(),
-                                        port,
-                                        location: Some(roku_url),
-                                        control_url: None,
-                                    });
-                                }
-                            }
-                        }
-
-                        // Generic Smart TV / DLNA MediaRenderer detection
-                        let desc_urls = [
-                            format!("http://{}:{}/description.xml", ip, port),
-                            format!("http://{}:{}/dev/0/desc.xml", ip, port),
-                            format!("http://{}:{}/upnp/desc.xml", ip, port),
-                        ];
-                        for d_url in desc_urls {
-                            if let Ok(resp) = client_clone.get(&d_url).send().await {
-                                if let Ok(xml) = resp.text().await {
-                                    let mut name = format!("Smart TV ({})", ip);
-                                    if let Some(s) = xml.find("<friendlyName>") {
-                                        if let Some(e) = xml[s..].find("</friendlyName>") {
-                                            name = xml[s + 14..s + e].trim().to_string();
-                                        }
-                                    }
-                                    let mut control_url = None;
-                                    if let Some(av_idx) =
-                                        xml.find("urn:schemas-upnp-org:service:AVTransport:1")
-                                    {
-                                        if let Some(ctrl_start) = xml[av_idx..].find("<controlURL>")
-                                        {
-                                            if let Some(ctrl_end) =
-                                                xml[av_idx + ctrl_start..].find("</controlURL>")
-                                            {
-                                                let raw_ctrl = xml[av_idx + ctrl_start + 12
-                                                    ..av_idx + ctrl_start + ctrl_end]
-                                                    .trim();
-                                                control_url = Some(if raw_ctrl.starts_with('/') {
-                                                    format!("http://{}:{}{}", ip, port, raw_ctrl)
-                                                } else {
-                                                    raw_ctrl.to_string()
-                                                });
-                                            }
-                                        }
-                                    }
-                                    return Some(DispositivoCastDTO {
-                                        id: format!("{}_{}", ip, port),
-                                        name,
-                                        r#type: "smart_tv".to_string(),
-                                        model: "Smart TV / DLNA".to_string(),
-                                        ip: ip.clone(),
-                                        port,
-                                        location: Some(d_url),
-                                        control_url,
-                                    });
-                                }
-                            }
-                        }
-
-                        return Some(DispositivoCastDTO {
-                            id: format!("{}_{}", ip, port),
-                            name: format!("Dispositivo de Red ({})", ip),
-                            r#type: "smart_tv".to_string(),
-                            model: format!("Puerto {}", port),
-                            ip: ip.clone(),
-                            port,
-                            location: None,
-                            control_url: None,
-                        });
-                    }
-                }
-            }
-            None
-        }));
-    }
-
-    for task in futures_util::future::join_all(scan_tasks).await {
-        if let Ok(Some(dev)) = task {
-            if !seen_ips.contains(&dev.ip) {
-                seen_ips.insert(dev.ip.clone());
-                devices.push(dev);
-            }
-        }
-    }
-
-    Ok(devices)
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn transmitir_a_dispositivo(
-    ip: String,
-    port: u16,
-    stream_url: String,
-    title: String,
-    artist: String,
-    thumbnail: Option<String>,
-    control_url: Option<String>,
-    track_id: Option<String>,
-) -> Result<bool, String> {
-    println!(
-        "[CAST] Transmitiendo '{}' por '{}' a {}:{} (Track: {:?}, Thumb: {:?})",
-        title, artist, ip, port, track_id, thumbnail
-    );
-
-    // 1. Resolve host computer's real LAN IP so the TV doesn't try to connect to localhost/127.0.0.1
-    let local_lan_ip = resolver_ip_local_para_tv(&ip);
-    let mut resolved_stream_url = stream_url.clone();
-    if resolved_stream_url.contains("127.0.0.1") {
-        resolved_stream_url = resolved_stream_url.replace("127.0.0.1", &local_lan_ip);
-    } else if resolved_stream_url.contains("localhost") {
-        resolved_stream_url = resolved_stream_url.replace("localhost", &local_lan_ip);
-    }
-
-    let mut resolved_thumbnail = thumbnail.unwrap_or_default();
-    if resolved_thumbnail.contains("127.0.0.1") {
-        resolved_thumbnail = resolved_thumbnail.replace("127.0.0.1", &local_lan_ip);
-    } else if resolved_thumbnail.contains("localhost") {
-        resolved_thumbnail = resolved_thumbnail.replace("localhost", &local_lan_ip);
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    // 2. Specialized Roku TV Direct Cast (Port 8060)
-    if port == 8060 {
-        let encoded_u = urlencoding::encode(&resolved_stream_url);
-        let encoded_t = urlencoding::encode(&title);
-        let encoded_a = urlencoding::encode(&artist);
-        let encoded_thumb = urlencoding::encode(&resolved_thumbnail);
-        let roku_urls = [
-            format!("http://{}:8060/launch/15667?u={}&format=mp3&songTitle={}&artistName={}&albumArtUrl={}", ip, encoded_u, encoded_t, encoded_a, encoded_thumb),
-            format!("http://{}:8060/input/15667?u={}&format=mp3", ip, encoded_u),
-            format!("http://{}:8060/launch/playonroku?u={}", ip, encoded_u),
-        ];
-        for r_url in roku_urls {
-            if let Ok(res) = client.post(&r_url).send().await {
-                if res.status().is_success() {
-                    println!("[CAST] Transmisión exitosa a Roku TV: {}", r_url);
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    // 3. DIAL App Launch (Chromecast, Android TV, Google TV, Samsung / LG / Sony TV YouTube)
-    if let Some(ref tid) = track_id {
-        let dial_urls = [
-            format!("http://{}:8008/apps/YouTube", ip),
-            format!("http://{}:{}/apps/YouTube", ip, port),
-            format!("http://{}:8008/apps/YouTube?v={}", ip, tid),
-        ];
-        for d_url in dial_urls {
-            let res = client
-                .post(&d_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(format!("v={}", tid))
-                .send()
-                .await;
-            if let Ok(r) = res {
-                if r.status().is_success() || r.status().as_u16() == 201 {
-                    println!("[CAST] Transmisión DIAL/YouTube exitosa a {}", d_url);
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    // 4. DLNA UPnP AVTransport MediaRenderer SOAP Playback
-    let mut dlna_endpoints = Vec::new();
-    if let Some(ctrl) = control_url {
-        dlna_endpoints.push(ctrl);
-    }
-
-    // Probe candidate descriptors to find active AVTransport control URLs
-    let candidate_desc_urls = [
-        format!("http://{}:{}/description.xml", ip, port),
-        format!("http://{}:{}/dev/0/desc.xml", ip, port),
-        format!("http://{}:{}/upnp/desc.xml", ip, port),
-        format!("http://{}:7676/smp_4_", ip),
-        format!("http://{}:7676/smp_23_", ip),
-        format!("http://{}:9197/dmr", ip),
-        format!("http://{}:52235/dmr.xml", ip),
-        format!("http://{}:49152/description.xml", ip),
-        format!("http://{}:49153/description.xml", ip),
-        format!("http://{}:1400/xml/device_description.xml", ip),
-    ];
-
-    for desc_url in candidate_desc_urls {
-        if let Ok(resp) = client.get(&desc_url).send().await {
-            if let Ok(xml) = resp.text().await {
-                if let Some(av_idx) = xml.find("urn:schemas-upnp-org:service:AVTransport:1") {
-                    if let Some(ctrl_start) = xml[av_idx..].find("<controlURL>") {
-                        if let Some(ctrl_end) = xml[av_idx + ctrl_start..].find("</controlURL>") {
-                            let raw_ctrl = xml
-                                [av_idx + ctrl_start + 12..av_idx + ctrl_start + ctrl_end]
-                                .trim();
-                            let formatted = if raw_ctrl.starts_with("http") {
-                                raw_ctrl.to_string()
-                            } else {
-                                let base = if let Ok(parsed_url) = reqwest::Url::parse(&desc_url) {
-                                    format!(
-                                        "{}://{}:{}",
-                                        parsed_url.scheme(),
-                                        parsed_url.host_str().unwrap_or(&ip),
-                                        parsed_url.port_or_known_default().unwrap_or(port)
-                                    )
-                                } else {
-                                    format!("http://{}:{}", ip, port)
-                                };
-                                if raw_ctrl.starts_with('/') {
-                                    format!("{}{}", base, raw_ctrl)
-                                } else {
-                                    format!("{}/{}", base, raw_ctrl)
-                                }
-                            };
-                            if !dlna_endpoints.contains(&formatted) {
-                                dlna_endpoints.push(formatted);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Default standard endpoints
-    dlna_endpoints.push(format!("http://{}:{}/AVTransport/control", ip, port));
-    dlna_endpoints.push(format!("http://{}:{}/upnp/control/AVTransport1", ip, port));
-    dlna_endpoints.push(format!("http://{}:{}/upnp/control/AVTransport", ip, port));
-    dlna_endpoints.push(format!("http://{}:7676/smp_4_", ip));
-    dlna_endpoints.push(format!(
-        "http://{}:1400/MediaRenderer/AVTransport/Control",
-        ip
-    ));
-
-    let escaped_title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let escaped_artist = artist
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let escaped_url = resolved_stream_url
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let escaped_thumb = resolved_thumbnail
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-
-    let stop_body = r#"<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body>
-    <u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-      <InstanceID>0</InstanceID>
-    </u:Stop>
-  </s:Body>
-</s:Envelope>"#;
-
-    let set_uri_body = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body>
-    <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-      <InstanceID>0</InstanceID>
-      <CurrentURI>{}</CurrentURI>
-      <CurrentURIMetaData>&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"&gt;&lt;item id="0" parentID="-1" restricted="1"&gt;&lt;dc:title&gt;{}&lt;/dc:title&gt;&lt;dc:creator&gt;{}&lt;/dc:creator&gt;&lt;upnp:artist&gt;{}&lt;/upnp:artist&gt;&lt;upnp:albumArtURI dlna:profileID="JPEG_MED"&gt;{}&lt;/upnp:albumArtURI&gt;&lt;upnp:icon&gt;{}&lt;/upnp:icon&gt;&lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;&lt;res protocolInfo="http-get:*:audio/mpeg:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"&gt;{}&lt;/res&gt;&lt;res protocolInfo="http-get:*:audio/mp4:*"&gt;{}&lt;/res&gt;&lt;res protocolInfo="http-get:*:audio/*:*"&gt;{}&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>
-    </u:SetAVTransportURI>
-  </s:Body>
-</s:Envelope>"#,
-        escaped_url,
-        escaped_title,
-        escaped_artist,
-        escaped_artist,
-        escaped_thumb,
-        escaped_thumb,
-        escaped_url,
-        escaped_url,
-        escaped_url
-    );
-
-    let play_body = r#"<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body>
-    <u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-      <InstanceID>0</InstanceID>
-      <Speed>1</Speed>
-    </u:Play>
-  </s:Body>
-</s:Envelope>"#;
-
-    for target_endpoint in dlna_endpoints {
-        let _ = client
-            .post(&target_endpoint)
-            .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header(
-                "SOAPAction",
-                "\"urn:schemas-upnp-org:service:AVTransport:1#Stop\"",
-            )
-            .body(stop_body)
-            .send()
-            .await;
-
-        let set_res = client
-            .post(&target_endpoint)
-            .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header(
-                "SOAPAction",
-                "\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
-            )
-            .body(set_uri_body.clone())
-            .send()
-            .await;
-
-        if let Ok(resp) = set_res {
-            if resp.status().is_success() {
-                let _ = client
-                    .post(&target_endpoint)
-                    .header("Content-Type", "text/xml; charset=\"utf-8\"")
-                    .header(
-                        "SOAPAction",
-                        "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
-                    )
-                    .body(play_body)
-                    .send()
-                    .await;
-                println!("[CAST] Transmisión DLNA exitosa a {}", target_endpoint);
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(true)
 }
 
 #[tauri::command]
@@ -2849,6 +2964,19 @@ async fn abrir_carpeta_descargas(app: tauri::AppHandle) -> Result<(), String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     }
     open::that(&dir).map_err(|e| format!("No se pudo abrir: {}", e))
+}
+
+#[tauri::command]
+async fn abrir_carpeta_sistema_descargas(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir().map(|h| h.join("Downloads")))
+        .map_err(|e| format!("No se pudo resolver Descargas: {}", e))?;
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    open::that(&dir).map_err(|e| format!("No se pudo abrir Descargas: {}", e))
 }
 
 #[derive(Serialize)]
@@ -3253,8 +3381,20 @@ fn obtener_mcp_info() -> Result<mcp::McpInfo, String> {
         port,
         http_url: format!("http://127.0.0.1:{}/mcp", port),
         sse_url: format!("http://127.0.0.1:{}/sse", port),
-        tools_count: 22,
+        tools_count: mcp::get_tool_count(),
     })
+}
+
+#[tauri::command]
+fn mcp_sync_snapshot(
+    snapshot: mcp::McpSnapshot,
+    state: tauri::State<'_, Arc<Mutex<mcp::McpSnapshot>>>,
+) -> Result<(), String> {
+    let mut guard = state
+        .lock()
+        .map_err(|_| "Error bloqueando snapshot MCP".to_string())?;
+    *guard = snapshot;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3310,34 +3450,54 @@ pub fn run() {
                 let mcp_media_state = media_state.clone();
                 app.manage(media_state);
 
+                let mcp_snapshot_state = Arc::new(Mutex::new(mcp::McpSnapshot::default()));
+                app.manage(mcp_snapshot_state.clone());
+
                 // Iniciar servidor MCP interno para herramientas de IA
                 let _ = mcp::start_mcp_server(
                     engine_arc.clone(),
                     mcp_media_state,
+                    mcp_snapshot_state,
                     handle.clone(),
                     capi_dir.clone(),
                 );
+
+                let voice_state = voice::VoiceEngineState::new(&capi_dir);
+                voice::prewarm_voice_engine(voice_state.clone());
 
                 let token = std::env::var("CAPI_PROXY_TOKEN")
                     .ok()
                     .filter(|t| t.len() >= 16)
                     .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 let local_roots = LocalRoots::default();
+                let proxy_client = build_proxy_http_client()?;
                 let local_port = start_local_server(
-                    capi_dir,
+                    capi_dir.clone(),
                     handle.clone(),
-                    proxy_media_state,
+                    proxy_media_state.clone(),
                     token.clone(),
                     local_roots.clone(),
+                    proxy_client.clone(),
                 )?;
+                let cast_state = cast::CastServerState::new(
+                    capi_dir,
+                    local_port,
+                    token.clone(),
+                    handle.clone(),
+                    proxy_media_state,
+                    local_roots.clone(),
+                    proxy_client,
+                );
                 app.manage(LocalServerState {
                     port: local_port,
                     token,
                 });
+                app.manage(cast_state);
                 app.manage(local_roots);
                 app.manage(DiscordState {
                     client: std::sync::Arc::new(Mutex::new(None)),
                 });
+                app.manage(voice_state);
                 Ok(())
             })() {
                 #[cfg(not(target_os = "linux"))]
@@ -3477,6 +3637,7 @@ pub fn run() {
             obtener_stream,
             obtener_playlist,
             descargar_cancion,
+            empaquetar_canciones,
             borrar_cancion,
             obtener_home,
             obtener_artista,
@@ -3492,11 +3653,15 @@ pub fn run() {
             seleccionar_carpeta,
             listar_archivos_locales,
             abrir_carpeta_descargas,
+            abrir_carpeta_sistema_descargas,
             obtener_espacio_almacenamiento,
             media_update_state,
             media_get_state,
-            descubrir_dispositivos_cast,
-            transmitir_a_dispositivo,
+            cast::descubrir_dispositivos_cast,
+            cast::transmitir_a_dispositivo,
+            cast::iniciar_servidor_cast,
+            cast::detener_servidor_cast,
+            cast::controlar_cast,
             consolidar_carpetas_descargas,
             obtener_reproducciones,
             suscribirse_canal,
@@ -3509,7 +3674,11 @@ pub fn run() {
             cerrar_sesion_ytm,
             sincronizar_ytm,
             abrir_login_ytm,
-            obtener_mcp_info
+            obtener_mcp_info,
+            mcp_sync_snapshot,
+            voice::iniciar_dictado_voz,
+            voice::detener_dictado_voz,
+            voice::cancelar_dictado_voz
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3688,6 +3857,53 @@ mod tests {
             15,
         );
         assert!(found_title.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn zip_writer_and_existing_audio_resolution() {
+        let temp_base = std::env::temp_dir().join(format!(
+            "capi_zip_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let capi_dir = temp_base.join("Capi");
+        let artist_dir = capi_dir.join("Melendi");
+        std::fs::create_dir_all(&artist_dir).unwrap();
+
+        let audio_file = artist_dir.join("Melendi - Tu jardín con enanitos.m4a");
+        let payload = vec![0x41u8; 4096];
+        std::fs::write(&audio_file, &payload).unwrap();
+
+        let track_input = PackageTrackInput {
+            id: "4eP6Z2HYMBU".to_string(),
+            title: "Tu jardín con enanitos".to_string(),
+            artist: "Melendi".to_string(),
+            primary_artist: Some("Melendi".to_string()),
+            existing_path: None,
+            folder: Some("Playlist 1".to_string()),
+        };
+        let resolved = resolve_existing_audio_path(&capi_dir, &track_input);
+        assert_eq!(resolved.as_ref(), Some(&audio_file));
+
+        let zip_path = temp_base.join("test_pack.zip");
+        write_stored_zip(
+            &zip_path,
+            &[(
+                "Melendi - Tu jardín con enanitos.m4a".to_string(),
+                audio_file,
+            )],
+        )
+        .unwrap();
+
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        assert!(zip_bytes.windows(4).any(|w| w == b"PK\x01\x02"));
+        assert!(zip_bytes.windows(4).any(|w| w == b"PK\x05\x06"));
+        assert!(zip_bytes.len() > 4096);
 
         let _ = std::fs::remove_dir_all(&temp_base);
     }

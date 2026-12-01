@@ -68,6 +68,28 @@ if (typeof window !== "undefined" && !(window as any).__TAURI_INTERNALS__) {
           case "descubrir_dispositivos_cast":
             result = [];
             break;
+          case "iniciar_servidor_cast":
+            result = {
+              active: true,
+              port: 12771,
+              token: "webdevtoken12345",
+              lan_ip: "127.0.0.1",
+              tv_url: "http://127.0.0.1:12771/tv?token=webdevtoken12345",
+            };
+            break;
+          case "transmitir_a_dispositivo":
+            result = {
+              ok: true,
+              direct_cast: false,
+              method: "tv_browser",
+              tv_url: "http://127.0.0.1:12771/tv?token=webdevtoken12345",
+              message: "Modo vista previa web",
+            };
+            break;
+          case "detener_servidor_cast":
+          case "controlar_cast":
+            result = true;
+            break;
           default:
             result = null;
             break;

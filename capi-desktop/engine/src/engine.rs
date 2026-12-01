@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustypipe::client::RustyPipe;
-use rustypipe::model::{AlbumItem, ArtistItem, MusicPlaylistItem, Thumbnail, TrackItem};
+use rustypipe::model::{AlbumItem, ArtistItem, MusicItem, MusicPlaylistItem, Thumbnail, TrackItem};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
@@ -90,7 +90,59 @@ impl Engine {
         &self,
         video_id: &str,
     ) -> Result<crate::ytm::MediaInfo, EngineError> {
-        self.ytm.get_media_info(video_id).await
+        let clean_id = crate::ytm::YtmClient::clean_video_id(video_id);
+        if clean_id.is_empty()
+            || clean_id.starts_with('/')
+            || clean_id.contains('\\')
+            || clean_id.starts_with("local:")
+        {
+            return Ok(crate::ytm::MediaInfo {
+                video_id: clean_id,
+                view_count: None,
+                likes: None,
+                dislikes: None,
+            });
+        }
+
+        if let Some(cached) = self.ytm.get_cached_media_info(&clean_id).await {
+            return Ok(cached);
+        }
+
+        let visitor_data = self.visitor_data(false).await.ok();
+
+        let rp_query = self.rp.query();
+        let (details_res, ytm_views) = tokio::join!(
+            self.with_timeout(rp_query.video_details(&clean_id)),
+            self.ytm
+                .fetch_ytm_player_views(&clean_id, visitor_data.as_deref())
+        );
+
+        let (rp_views, rp_likes) = match details_res {
+            Ok(details) => (Some(details.view_count), details.like_count.map(u64::from)),
+            Err(_) => (None, None),
+        };
+
+        let mut view_count = rp_views.or(ytm_views);
+        let mut likes = rp_likes;
+        let mut dislikes = None;
+
+        if view_count.is_none() {
+            let (ryd_views, ryd_likes, ryd_dislikes) = self.ytm.fetch_ryd_fallback(&clean_id).await;
+            view_count = ryd_views;
+            if likes.is_none() {
+                likes = ryd_likes;
+            }
+            dislikes = ryd_dislikes;
+        }
+
+        let info = crate::ytm::MediaInfo {
+            video_id: clean_id.clone(),
+            view_count,
+            likes,
+            dislikes,
+        };
+        self.ytm.cache_media_info(&clean_id, &info).await;
+        Ok(info)
     }
 
     pub async fn subscribe_channel(
@@ -150,6 +202,49 @@ impl Engine {
 
     // ─── Catálogo ─────────────────────────────────────────────────────
 
+    async fn fetch_search_with_main(
+        &self,
+        query: &str,
+    ) -> Result<(Vec<Song>, Option<String>), EngineError> {
+        let q_tracks = self.rp.query();
+        let q_main = self.rp.query();
+        let (tracks_res, main_res) = tokio::join!(
+            self.with_timeout(q_tracks.music_search_tracks(query)),
+            self.with_timeout(q_main.music_search_main(query))
+        );
+
+        let result = tracks_res?;
+        let mut songs: Vec<Song> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        // Priorizar canciones destacadas / Top Result de la búsqueda principal si existen
+        if let Ok(main) = main_res {
+            for item in &main.items.items {
+                if let MusicItem::Track(track) = item {
+                    if seen_ids.insert(track.id.clone()) {
+                        songs.push(song_from_track(track));
+                    }
+                }
+            }
+        }
+
+        for track in &result.items.items {
+            if seen_ids.insert(track.id.clone()) {
+                songs.push(song_from_track(track));
+            }
+        }
+
+        let continuation = result.items.ctoken.map(|ctoken| {
+            if let Some(ref vd) = result.items.visitor_data {
+                format!("{ctoken}:::{vd}")
+            } else {
+                ctoken
+            }
+        });
+
+        Ok((songs, continuation))
+    }
+
     pub async fn search(&self, query: &str) -> Result<Vec<Song>, EngineError> {
         let query = query.trim();
         if query.is_empty() {
@@ -162,10 +257,7 @@ impl Engine {
             }
         }
 
-        let result = self
-            .with_timeout(self.rp.query().music_search_tracks(query))
-            .await?;
-        let songs: Vec<Song> = result.items.items.iter().map(song_from_track).collect();
+        let (songs, _) = self.fetch_search_with_main(query).await?;
 
         {
             let mut cache = self.searches.write().await;
@@ -198,18 +290,7 @@ impl Engine {
             });
         }
 
-        let result = self
-            .with_timeout(self.rp.query().music_search_tracks(query))
-            .await?;
-        let songs: Vec<Song> = result.items.items.iter().map(song_from_track).collect();
-
-        let continuation = result.items.ctoken.map(|ctoken| {
-            if let Some(ref vd) = result.items.visitor_data {
-                format!("{ctoken}:::{vd}")
-            } else {
-                ctoken
-            }
-        });
+        let (songs, continuation) = self.fetch_search_with_main(query).await?;
 
         Ok(SearchPage {
             songs,
@@ -440,8 +521,21 @@ impl Engine {
                 return Ok(cached.info.clone());
             }
         }
+        self.resolve_and_cache_stream(video_id, false).await
+    }
 
-        let visitor_data = self.visitor_data(false).await?;
+    /// Fuerza la resolución de una URL de stream nueva ignorando la caché previa.
+    pub async fn stream_fresh(&self, video_id: &str) -> Result<StreamInfo, EngineError> {
+        self.streams.write().await.remove(video_id);
+        self.resolve_and_cache_stream(video_id, true).await
+    }
+
+    async fn resolve_and_cache_stream(
+        &self,
+        video_id: &str,
+        force_visitor: bool,
+    ) -> Result<StreamInfo, EngineError> {
+        let visitor_data = self.visitor_data(force_visitor).await?;
 
         let info =
             match self.fetch_visionos_stream(video_id, &visitor_data).await {

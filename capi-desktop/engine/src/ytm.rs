@@ -173,22 +173,32 @@ impl YtmClient {
     // ─── Cabeceras y Peticiones InnerTube ─────────────────────────────
 
     fn build_headers(&self, session: &YtmSession) -> HeaderMap {
+        self.build_headers_for(session, YTM_ORIGIN, YTM_CLIENT_NAME, YTM_CLIENT_VERSION)
+    }
+
+    fn build_headers_for(
+        &self,
+        session: &YtmSession,
+        origin: &str,
+        client_name: &str,
+        client_version: &str,
+    ) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert("X-Goog-Api-Format-Version", HeaderValue::from_static("1"));
-        headers.insert(
-            "X-YouTube-Client-Name",
-            HeaderValue::from_static(YTM_CLIENT_NAME),
-        );
-        headers.insert(
-            "X-YouTube-Client-Version",
-            HeaderValue::from_static(YTM_CLIENT_VERSION),
-        );
-        headers.insert(ORIGIN, HeaderValue::from_static(YTM_ORIGIN));
-        headers.insert(
-            REFERER,
-            HeaderValue::from_static("https://music.youtube.com/"),
-        );
+        if let Ok(val) = HeaderValue::from_str(client_name) {
+            headers.insert("X-YouTube-Client-Name", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(client_version) {
+            headers.insert("X-YouTube-Client-Version", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(origin) {
+            headers.insert(ORIGIN, val.clone());
+            headers.insert("X-Origin", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&format!("{origin}/")) {
+            headers.insert(REFERER, val);
+        }
 
         if let Some(ref vd) = session.visitor_data {
             if let Ok(val) = HeaderValue::from_str(vd) {
@@ -196,12 +206,12 @@ impl YtmClient {
             }
         }
 
-        if let Some(sapisid) = extract_sapisid(&session.cookie) {
+        if extract_sapisid(&session.cookie).is_some() {
+            headers.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
             if let Ok(cookie_val) = HeaderValue::from_str(&session.cookie) {
                 headers.insert(COOKIE, cookie_val);
             }
-            let (timestamp, hash) = generate_sapisid_hash(sapisid, YTM_ORIGIN);
-            let auth_str = format!("SAPISIDHASH {}_{}", timestamp, hash);
+            let auth_str = build_sapisid_auth_header(&session.cookie, origin);
             if let Ok(auth_val) = HeaderValue::from_str(&auth_str) {
                 headers.insert(AUTHORIZATION, auth_val);
             }
@@ -211,30 +221,51 @@ impl YtmClient {
     }
 
     fn build_context_json(&self, session: &YtmSession) -> Value {
-        let on_behalf_of = session
+        self.build_context_json_with_visitor(session, session.visitor_data.as_deref())
+    }
+
+    fn build_context_json_with_visitor(
+        &self,
+        session: &YtmSession,
+        visitor_override: Option<&str>,
+    ) -> Value {
+        let user_obj = if let Some((delegated, primary)) = session
             .data_sync_id
             .as_deref()
-            .map(|id| id.split("||").next().unwrap_or(id).trim());
-        serde_json::json!({
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": YTM_CLIENT_VERSION,
-                "hl": "es",
-                "gl": "ES",
-                "visitorData": session.visitor_data
-            },
-            "user": {
-                "onBehalfOfUser": on_behalf_of,
-                "dataSyncId": on_behalf_of,
+            .and_then(|id| id.split_once("||"))
+            .filter(|(d, p)| !d.trim().is_empty() && !p.trim().is_empty())
+        {
+            let _ = primary;
+            serde_json::json!({
+                "onBehalfOfUser": delegated.trim(),
                 "lockedSafetyMode": false
-            }
+            })
+        } else {
+            serde_json::json!({
+                "lockedSafetyMode": false
+            })
+        };
+
+        let mut client = serde_json::json!({
+            "clientName": "WEB_REMIX",
+            "clientVersion": YTM_CLIENT_VERSION,
+            "hl": "es",
+            "gl": "ES"
+        });
+        if let Some(vd) = visitor_override.filter(|v| !v.trim().is_empty()) {
+            client["visitorData"] = Value::String(vd.to_string());
+        }
+
+        serde_json::json!({
+            "client": client,
+            "user": user_obj
         })
     }
 
     // ─── Cantidad de Reproducciones (Media Info) ──────────────────────
 
-    pub async fn get_media_info(&self, video_id: &str) -> Result<MediaInfo, EngineError> {
-        let clean_id = if video_id.contains("v=") {
+    pub fn clean_video_id(video_id: &str) -> String {
+        if video_id.contains("v=") {
             video_id
                 .split("v=")
                 .nth(1)
@@ -245,7 +276,88 @@ impl YtmClient {
         } else {
             video_id
         }
-        .trim();
+        .trim()
+        .to_string()
+    }
+
+    pub async fn get_cached_media_info(&self, clean_id: &str) -> Option<MediaInfo> {
+        let cache = self.media_cache.read().await;
+        if let Some((info, timestamp)) = cache.get(clean_id) {
+            if timestamp.elapsed() < Duration::from_secs(600) && info.view_count.is_some() {
+                return Some(info.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn cache_media_info(&self, clean_id: &str, info: &MediaInfo) {
+        if info.view_count.is_some() {
+            let mut cache = self.media_cache.write().await;
+            cache.insert(clean_id.to_string(), (info.clone(), Instant::now()));
+        }
+    }
+
+    pub async fn fetch_ytm_player_views(
+        &self,
+        clean_id: &str,
+        fallback_visitor_data: Option<&str>,
+    ) -> Option<u64> {
+        let session = self.session.read().await;
+        let vd = session.visitor_data.as_deref().or(fallback_visitor_data);
+        let body = serde_json::json!({
+            "context": self.build_context_json_with_visitor(&session, vd),
+            "videoId": clean_id
+        });
+        let mut headers = self.build_headers(&session);
+        if !headers.contains_key("X-Goog-Visitor-Id") {
+            if let Some(v) = vd.and_then(|s| HeaderValue::from_str(s).ok()) {
+                headers.insert("X-Goog-Visitor-Id", v);
+            }
+        }
+        drop(session);
+
+        let res = self
+            .http
+            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .timeout(Duration::from_secs(5))
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+
+        let json = res.json::<Value>().await.ok()?;
+        let view_str = json["videoDetails"]["viewCount"].as_str()?;
+        view_str.parse::<u64>().ok()
+    }
+
+    pub async fn fetch_ryd_fallback(
+        &self,
+        clean_id: &str,
+    ) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let url = format!("https://returnyoutubedislikeapi.com/Votes?videoId={clean_id}");
+        let res = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+
+        if let Ok(res) = res {
+            if res.status().is_success() {
+                if let Ok(json) = res.json::<Value>().await {
+                    let view_count = json["viewCount"].as_u64();
+                    let likes = json["likes"].as_u64();
+                    let dislikes = json["dislikes"].as_u64();
+                    return (view_count, likes, dislikes);
+                }
+            }
+        }
+        (None, None, None)
+    }
+
+    pub async fn get_media_info(&self, video_id: &str) -> Result<MediaInfo, EngineError> {
+        let clean_id = Self::clean_video_id(video_id);
 
         if clean_id.is_empty()
             || clean_id.starts_with('/')
@@ -253,88 +365,32 @@ impl YtmClient {
             || clean_id.starts_with("local:")
         {
             return Ok(MediaInfo {
-                video_id: clean_id.to_string(),
+                video_id: clean_id,
                 view_count: None,
                 likes: None,
                 dislikes: None,
             });
         }
 
-        // Verificar caché en memoria (TTL de 10 minutos, sólo si tiene datos reales)
-        {
-            let cache = self.media_cache.read().await;
-            if let Some((info, timestamp)) = cache.get(clean_id) {
-                if timestamp.elapsed() < Duration::from_secs(600) && info.view_count.is_some() {
-                    return Ok(info.clone());
-                }
-            }
+        if let Some(cached) = self.get_cached_media_info(&clean_id).await {
+            return Ok(cached);
         }
 
-        // 1. Petición oficial a YouTube Music player API para el viewCount real
-        let ytm_fut = async {
-            let session = self.session.read().await;
-            let body = serde_json::json!({
-                "context": self.build_context_json(&session),
-                "videoId": clean_id
-            });
-            let headers = self.build_headers(&session);
-
-            let res = self
-                .http
-                .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .timeout(Duration::from_secs(5))
-                .headers(headers)
-                .json(&body)
-                .send()
-                .await;
-
-            if let Ok(res) = res {
-                if let Ok(json) = res.json::<Value>().await {
-                    let view_str = json["videoDetails"]["viewCount"].as_str();
-                    return view_str.and_then(|s| s.parse::<u64>().ok());
-                }
-            }
-            None
-        };
-
-        // 2. Petición a ReturnYouTubeDislike para likes, dislikes y fallback de vistas
-        let ryd_fut = async {
-            let url = format!("https://returnyoutubedislikeapi.com/Votes?videoId={clean_id}");
-            let res = self
-                .http
-                .get(&url)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
-
-            if let Ok(res) = res {
-                if res.status().is_success() {
-                    if let Ok(json) = res.json::<Value>().await {
-                        let view_count = json["viewCount"].as_u64();
-                        let likes = json["likes"].as_u64();
-                        let dislikes = json["dislikes"].as_u64();
-                        return (view_count, likes, dislikes);
-                    }
-                }
-            }
-            (None, None, None)
-        };
-
-        let (ytm_views, (ryd_views, likes, dislikes)) = tokio::join!(ytm_fut, ryd_fut);
+        let (ytm_views, (ryd_views, likes, dislikes)) = tokio::join!(
+            self.fetch_ytm_player_views(&clean_id, None),
+            self.fetch_ryd_fallback(&clean_id)
+        );
 
         let view_count = ytm_views.or(ryd_views);
 
         let info = MediaInfo {
-            video_id: clean_id.to_string(),
+            video_id: clean_id.clone(),
             view_count,
             likes,
             dislikes,
         };
 
-        if info.view_count.is_some() {
-            let mut cache = self.media_cache.write().await;
-            cache.insert(clean_id.to_string(), (info.clone(), Instant::now()));
-        }
+        self.cache_media_info(&clean_id, &info).await;
 
         Ok(info)
     }
@@ -401,17 +457,19 @@ impl YtmClient {
         channel_id: &str,
         subscribe: bool,
     ) -> Result<bool, EngineError> {
-        let endpoint = if subscribe {
-            "https://music.youtube.com/youtubei/v1/subscription/subscribe"
+        let action_path = if subscribe {
+            "subscription/subscribe"
         } else {
-            "https://music.youtube.com/youtubei/v1/subscription/unsubscribe"
+            "subscription/unsubscribe"
         };
 
-        let session = self.session.read().await;
-        if extract_sapisid(&session.cookie).is_none() {
-            return Err(EngineError::Unavailable(
-                "Inicia sesión con YouTube Music para suscribirte a canales.".into(),
-            ));
+        {
+            let session = self.session.read().await;
+            if extract_sapisid(&session.cookie).is_none() {
+                return Err(EngineError::Unavailable(
+                    "Inicia sesión con YouTube Music para suscribirte a canales.".into(),
+                ));
+            }
         }
 
         let clean_id = if channel_id.starts_with("UC") {
@@ -422,23 +480,76 @@ impl YtmClient {
                 .unwrap_or_else(|_| channel_id.to_string())
         };
 
-        let body = serde_json::json!({
+        // 1. Intentar en YouTube Music InnerTube
+        let session = self.session.read().await.clone();
+        let ytm_endpoint = format!("https://music.youtube.com/youtubei/v1/{action_path}");
+        let ytm_body = serde_json::json!({
             "context": self.build_context_json(&session),
             "channelIds": [clean_id]
         });
-        let headers = self.build_headers(&session);
-        drop(session);
+        let ytm_headers = self.build_headers(&session);
 
-        let response = self
+        let ytm_res = self
             .http
-            .post(endpoint)
-            .headers(headers)
-            .json(&body)
+            .post(&ytm_endpoint)
+            .headers(ytm_headers)
+            .json(&ytm_body)
+            .send()
+            .await;
+
+        let last_err;
+        match ytm_res {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let has_error_obj = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned())
+                    .is_some();
+                if status.is_success() && !has_error_obj {
+                    return Ok(true);
+                }
+                last_err = format!("YTM HTTP {status}: {text}");
+            }
+            Err(e) => {
+                last_err = format!("YTM network error: {e}");
+            }
+        }
+
+        // 2. Fallback directo a www.youtube.com InnerTube (WEB client)
+        let yt_endpoint = format!("https://www.youtube.com/youtubei/v1/{action_path}");
+        let mut web_context = self.build_context_json(&session);
+        web_context["client"]["clientName"] = Value::String("WEB".to_string());
+        web_context["client"]["clientVersion"] = Value::String("2.20250101.00.00".to_string());
+        let yt_body = serde_json::json!({
+            "context": web_context,
+            "channelIds": [clean_id]
+        });
+        let yt_headers =
+            self.build_headers_for(&session, "https://www.youtube.com", "1", "2.20250101.00.00");
+
+        let yt_res = self
+            .http
+            .post(&yt_endpoint)
+            .headers(yt_headers)
+            .json(&yt_body)
             .send()
             .await
             .map_err(|e| EngineError::Network(format!("Error al suscribirse: {e}")))?;
 
-        Ok(response.status().is_success())
+        let status = yt_res.status();
+        let text = yt_res.text().await.unwrap_or_default();
+        let has_error_obj = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").cloned())
+            .is_some();
+        if status.is_success() && !has_error_obj {
+            return Ok(true);
+        }
+
+        Err(EngineError::Network(format!(
+            "No se pudo completar la suscripción ({status}). Detalle: {last_err} | {text}"
+        )))
     }
 
     // ─── Crear, Eliminar y Editar Playlists en YouTube Music ──────────
@@ -1110,6 +1221,42 @@ pub fn generate_sapisid_hash(sapisid: &str, origin: &str) -> (u64, String) {
     hasher.update(format!("{timestamp} {sapisid} {origin}").as_bytes());
     let hash = format!("{:x}", hasher.finalize());
     (timestamp, hash)
+}
+
+fn build_sapisid_auth_header(cookie: &str, origin: &str) -> String {
+    let mut parts = Vec::new();
+    let mut sapisid_val = None;
+    let mut p1_val = None;
+    let mut p3_val = None;
+
+    for part in cookie.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "SAPISID" {
+                sapisid_val = Some(val);
+            } else if key == "__Secure-1PAPISID" {
+                p1_val = Some(val);
+            } else if key == "__Secure-3PAPISID" {
+                p3_val = Some(val);
+            }
+        }
+    }
+
+    if let Some(s) = sapisid_val.or(p3_val).or(p1_val) {
+        let (ts, h) = generate_sapisid_hash(s, origin);
+        parts.push(format!("SAPISIDHASH {ts}_{h}"));
+    }
+    if let Some(s) = p1_val {
+        let (ts, h) = generate_sapisid_hash(s, origin);
+        parts.push(format!("SAPISID1PHASH {ts}_{h}"));
+    }
+    if let Some(s) = p3_val {
+        let (ts, h) = generate_sapisid_hash(s, origin);
+        parts.push(format!("SAPISID3PHASH {ts}_{h}"));
+    }
+
+    parts.join(" ")
 }
 
 fn parse_duration_str(s: &str) -> Option<u32> {

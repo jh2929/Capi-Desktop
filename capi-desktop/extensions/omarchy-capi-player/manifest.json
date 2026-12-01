@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "capi.player",
+  "name": "Capi Music",
+  "version": "1.0.0",
+  "author": "Capi",
+  "description": "Controles de reproducción y estado en tiempo real de Capi Music",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Capi Music",
+    "description": "Controla Capi Music desde la barra superior del sistema",
+    "category": "Audio",
+    "allowMultiple": false
+  }
+}
